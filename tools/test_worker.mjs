@@ -93,3 +93,20 @@ for (const pips of [[], ['relay.example.com:443']]) {
 context.fetch = async () => ({ json: async () => ({ Answer: [{ type: 1, data: '10.0.0.1' }] }) });
 await assert.rejects(vm.runInContext('nat64Address("internal.example.com", "2a02:898:146:64::")', context), /no public IPv4/);
 console.log('Worker NAT64: used without a relay and after a failing relay; private answers refused.');
+
+// A failure inside the handler is an answer, never error 1101: an unreachable fallback site
+// gets the default page, and a WebSocket upgrade that throws gets a 500.
+{
+    const env = { ENV: Buffer.from(JSON.stringify({ v: 1, id: uuid, pips: [], fb: 'https://fallback.example' })).toString('base64') };
+    Object.assign(context, { Response, Request, URL, env });
+    context.fetch = async () => { throw new Error('fallback unreachable'); };
+    context.request = new Request('https://w.example/');
+    const page = await vm.runInContext('worker.fetch(request, env)', context);
+    assert.equal(page.status, 404, 'unreachable fallback answers with the default page');
+
+    context.WebSocketPair = function () { throw new Error('upgrade failed'); };
+    context.request = new Request('https://w.example/', { headers: { Upgrade: 'websocket' } });
+    const upgrade = await vm.runInContext('worker.fetch(request, env)', context);
+    assert.equal(upgrade.status, 500, 'a throwing upgrade answers 500 instead of rejecting');
+}
+console.log('Worker handler: failures become responses, never a rejected promise (error 1101).');
