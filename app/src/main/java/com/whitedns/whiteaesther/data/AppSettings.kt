@@ -401,8 +401,11 @@ data class AppSettings(
     val chain: ChainSettings = ChainSettings(),
     val worker: WorkerDeployment? = null,
     /**
-     * Offer the local SOCKS5 proxy to the rest of the network, not just this
-     * phone.
+     * Offer the local proxy to the rest of the network, not just this phone.
+     *
+     * One port speaks SOCKS5 and HTTP, both behind the same credentials: the
+     * engine tells them apart by the first byte, as mihomo's mixed inbound
+     * does when a chain takes the port.
      *
      * Proxy mode only. Whole-device mode has no listener to share: the tunnel
      * is an interface, and another machine cannot route into it.

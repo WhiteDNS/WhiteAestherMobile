@@ -329,8 +329,8 @@
     <string name="notify_title_tun">WhiteAesther device VPN</string>
     <string name="notify_whole_device_protected">Whole-device traffic is protected</string>
     <string name="notify_traffic">↓ %1$s · ↑ %2$s</string>
-    <string name="notify_socks_shared">SOCKS5 shared on the local network, port %1$d</string>
-    <string name="notify_socks_local">SOCKS5 listening on 127.0.0.1:%1$d</string>
+    <string name="notify_socks_shared">SOCKS5 and HTTP shared on the local network, port %1$d</string>
+    <string name="notify_socks_local">SOCKS5 and HTTP listening on 127.0.0.1:%1$d</string>
     <string name="status_preparing_connection">Preparing connection</string>
     <string name="status_restoring">Restoring WhiteAesther</string>
     <string name="status_reconnecting_tun">Reconnecting whole-device VPN</string>
@@ -428,8 +428,8 @@
     <string name="endpoint_example">Looks like 162.159.197.3:443</string>
     <string name="fallback_substituted">%1$s did not work, so fallback used %2$s instead. Turn off Fall back automatically if you would rather it failed than substituted.</string>
     <string name="everything_else_real_address">Everything else is using your real address, connected or not.</string>
-    <string name="proxy_needs_pointing">Only apps configured to use this SOCKS5 address connect through the tunnel.</string>
-    <string name="point_devices_at">Point other devices at %1$s:%2$d as a SOCKS5 proxy.</string>
+    <string name="proxy_needs_pointing">Only apps configured to use this address as a SOCKS5 or HTTP proxy connect through the tunnel.</string>
+    <string name="point_devices_at">Point other devices at %1$s:%2$d as a SOCKS5 or HTTP proxy.</string>
     <string name="status_validating_engine">Validating native engine</string>
     <string name="status_connecting_to">Connecting to %1$s</string>
     <string name="status_connecting_for_chain">Connecting to %1$s for the exit chain</string>

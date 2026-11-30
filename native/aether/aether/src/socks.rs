@@ -369,6 +369,21 @@ async fn serve_with_access<L: Borrow<TcpListener>>(
                 log::warn!("socks5 refused {peer}: not on this device's local network");
                 return;
             }
+            // One port for both, as mihomo's mixed inbound and the desktop
+            // share do: phones, TVs and system proxy settings often speak
+            // only HTTP. A socks5 greeting always opens with 0x05, and no
+            // HTTP method does.
+            let mut first = [0u8; 1];
+            match tokio::time::timeout(HANDSHAKE_TIMEOUT, sock.peek(&mut first)).await {
+                Ok(Ok(1)) if first[0] != VER => {
+                    if let Err(e) = handle_http_client(sock, stack, &access).await {
+                        log::debug!("http proxy client {peer} ended: {e}");
+                    }
+                    return;
+                }
+                Ok(Ok(1)) => {}
+                _ => return,
+            }
             if let Err(e) = handle_client(sock, stack, bind_ip, &access).await {
                 log::debug!("socks client {peer} ended: {e}");
             }
@@ -2855,16 +2870,17 @@ const HTTP_HEAD_LIMIT: usize = 16 * 1024;
 pub async fn serve_http<L: Borrow<TcpListener>>(listener: L, stack: StackHandle) -> Result<()> {
     let listen = listener.borrow().local_addr()?;
     log::info!("[+] http proxy listening on {listen}");
-    // Never guarded, unlike socks5 above: the http proxy checks neither a
-    // password nor the source address. Android never starts it -- it is gated
-    // behind AETHER_HTTP_PROXY, which the bridge does not set -- so this warns
-    // for the desktop builds that can.
+    // Never guarded, unlike socks5 above: this separate listener checks
+    // neither a password nor the source address. Android never starts it --
+    // it is gated behind AETHER_HTTP_PROXY, which the bridge does not set, and
+    // Android's HTTP clients reach the guarded socks5 port instead -- so this
+    // warns for the desktop builds that can.
     warn_if_world_reachable("http proxy", listen, false);
 
     accept_clients(listener, "http proxy", client_limit(), move |sock, peer| {
         let stack = stack.clone();
         async move {
-            if let Err(e) = handle_http_client(sock, stack).await {
+            if let Err(e) = handle_http_client(sock, stack, &Access::default()).await {
                 log::debug!("http proxy client {peer} ended: {e}");
             }
         }
@@ -2960,8 +2976,9 @@ where
 
     match &request.rewritten {
         Some(line) => {
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
-            remote.write_all(format!("{line}{rest}").as_bytes()).await?;
+            remote
+                .write_all(origin_head(line, &text).as_bytes())
+                .await?;
         }
         None => {
             sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -3094,7 +3111,88 @@ async fn open_tunneled(stack: &StackHandle, target: Target, port: u16) -> Result
     Ok((sender, from_stack, Vec::new()))
 }
 
-async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<()> {
+/// Whether the request head `text` signs in as `access` demands.
+///
+/// `Proxy-Authorization: Basic`, the one scheme every proxy client offers.
+/// Compared encoded and in constant time, as the socks5 password is.
+fn http_signed_in(text: &str, access: &Access) -> bool {
+    let Some(credentials) = access.credentials.as_ref() else {
+        return true;
+    };
+    let expected = base64::Engine::encode(
+        &base64::engine::general_purpose::STANDARD,
+        format!("{}:{}", credentials.username, credentials.password),
+    );
+    let mut signed_in = false;
+    for line in text.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.trim().eq_ignore_ascii_case("proxy-authorization") {
+            continue;
+        }
+        let mut parts = value.split_whitespace();
+        let (Some(scheme), Some(offered)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if scheme.eq_ignore_ascii_case("basic") {
+            signed_in |= constant_time_eq(offered.as_bytes(), expected.as_bytes());
+        }
+    }
+    signed_in
+}
+
+/// The head a plain-HTTP request goes on to the origin with: `line` in origin
+/// form, then the client's headers less the ones meant for this proxy.
+///
+/// Proxy-Authorization is the LAN password, and must not reach a website in
+/// clear text. The connection is closed after one exchange because the relay
+/// after this point is a byte pipe: a keep-alive client's next request would
+/// skip the password check and go to this origin whatever host it names. A
+/// request asking to upgrade (a ws:// socket) keeps its Connection header, as
+/// the upgrade needs it and the connection stays with this one origin.
+fn origin_head(line: &str, text: &str) -> String {
+    let headers: Vec<&str> = text
+        .split("\r\n")
+        .skip(1)
+        .filter(|header| !header.is_empty())
+        .collect();
+    let name_of = |header: &str| {
+        header
+            .split(':')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase()
+    };
+    let upgrading = headers.iter().any(|header| name_of(header) == "upgrade");
+
+    let mut out = line.to_string();
+    for header in headers {
+        let name = name_of(header);
+        let hop = matches!(name.as_str(), "proxy-authorization" | "proxy-connection")
+            || (!upgrading && matches!(name.as_str(), "connection" | "keep-alive"));
+        if !hop {
+            out.push_str(header);
+            out.push_str("\r\n");
+        }
+    }
+    if !upgrading {
+        out.push_str("Connection: close\r\n");
+    }
+    out.push_str("\r\n");
+    out
+}
+
+const HTTP_UNAUTHORIZED: &[u8] = b"HTTP/1.1 407 Proxy Authentication Required\r\n\
+    Proxy-Authenticate: Basic realm=\"WhiteAesther\"\r\n\
+    Content-Length: 0\r\nConnection: close\r\n\r\n";
+
+async fn handle_http_client(
+    mut sock: TcpStream,
+    stack: StackHandle,
+    access: &Access,
+) -> Result<()> {
     let (head, early) = tokio::time::timeout(HANDSHAKE_TIMEOUT, read_head(&mut sock))
         .await
         .map_err(|_| {
@@ -3102,6 +3200,15 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
         })??;
     let text = String::from_utf8_lossy(&head).to_string();
     let first_line = text.lines().next().unwrap_or_default();
+
+    // Before the request is looked at, as the socks5 password is asked before
+    // the target: a client without it learns nothing about the routes.
+    if !http_signed_in(&text, access) {
+        let _ = sock.write_all(HTTP_UNAUTHORIZED).await;
+        return Err(AetherError::Other(
+            "bad or missing http proxy credentials".into(),
+        ));
+    }
 
     let request = match parse_request_line(first_line) {
         Some(value) => value,
@@ -3145,13 +3252,10 @@ async fn handle_http_client(mut sock: TcpStream, stack: StackHandle) -> Result<(
 
     let (sender, from_stack, leftover) = channel;
 
-    let preamble = match &request.rewritten {
-        Some(line) => {
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
-            Some(format!("{line}{rest}").into_bytes())
-        }
-        None => None,
-    };
+    let preamble = request
+        .rewritten
+        .as_ref()
+        .map(|line| origin_head(line, &text).into_bytes());
 
     if request.rewritten.is_none() {
         sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
@@ -3212,9 +3316,8 @@ async fn relay_http_direct(
     match &request.rewritten {
         Some(line) => {
             let text = String::from_utf8_lossy(head).to_string();
-            let rest = text.split_once("\r\n").map(|(_, tail)| tail).unwrap_or("");
             upstream
-                .write_all(format!("{line}{rest}").as_bytes())
+                .write_all(origin_head(line, &text).as_bytes())
                 .await?;
         }
         None => {
@@ -3355,6 +3458,173 @@ mod http_proxy_tests {
     fn a_malformed_line_is_rejected() {
         assert!(parse_request_line("").is_none());
         assert!(parse_request_line("CONNECT").is_none());
+    }
+}
+
+#[cfg(test)]
+mod mixed_port_tests {
+    use super::*;
+
+    fn guarded() -> Access {
+        Access {
+            credentials: Some(Credentials {
+                username: "phone".into(),
+                password: "s3cret:pw".into(),
+            }),
+        }
+    }
+
+    fn basic(pair: &str) -> String {
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, pair)
+    }
+
+    #[test]
+    fn only_the_exact_basic_pair_signs_in() {
+        let ok = format!(
+            "CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            basic("phone:s3cret:pw")
+        );
+        assert!(http_signed_in(&ok, &guarded()));
+        let lower = format!(
+            "CONNECT a:443 HTTP/1.1\r\nproxy-authorization:  basic {}\r\n\r\n",
+            basic("phone:s3cret:pw")
+        );
+        assert!(http_signed_in(&lower, &guarded()));
+
+        let wrong = format!(
+            "CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            basic("phone:guess")
+        );
+        assert!(!http_signed_in(&wrong, &guarded()));
+        let other_header = format!(
+            "CONNECT a:443 HTTP/1.1\r\nAuthorization: Basic {}\r\n\r\n",
+            basic("phone:s3cret:pw")
+        );
+        assert!(!http_signed_in(&other_header, &guarded()));
+        assert!(!http_signed_in(
+            "CONNECT a:443 HTTP/1.1\r\n\r\n",
+            &guarded()
+        ));
+        assert!(!http_signed_in(
+            "CONNECT a:443 HTTP/1.1\r\nProxy-Authorization: Bearer x\r\n\r\n",
+            &guarded()
+        ));
+    }
+
+    #[test]
+    fn a_listener_without_a_password_signs_everyone_in() {
+        assert!(http_signed_in(
+            "CONNECT a:443 HTTP/1.1\r\n\r\n",
+            &Access::default()
+        ));
+    }
+
+    #[test]
+    fn the_origin_never_sees_the_proxy_password_and_the_exchange_ends_after_one_request() {
+        let text = "GET http://a/x HTTP/1.1\r\nHost: a\r\nProxy-Authorization: Basic cGhvbmU6eA==\r\n\
+                    Proxy-Connection: keep-alive\r\nConnection: keep-alive\r\nKeep-Alive: 5\r\nAccept: */*\r\n\r\n";
+        assert_eq!(
+            origin_head("GET /x HTTP/1.1\r\n", text),
+            "GET /x HTTP/1.1\r\nHost: a\r\nAccept: */*\r\nConnection: close\r\n\r\n"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_keeps_its_connection_header() {
+        let text =
+            "GET http://a/ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+                    Proxy-Authorization: Basic cGhvbmU6eA==\r\n\r\n";
+        assert_eq!(
+            origin_head("GET /ws HTTP/1.1\r\n", text),
+            "GET /ws HTTP/1.1\r\nHost: a\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"
+        );
+    }
+
+    /// A guarded listener on loopback, served the way the engine serves its port.
+    async fn mixed_port(access: Access) -> (SocketAddr, impl Drop) {
+        let (to_stack, stack_in) = mpsc::channel(64);
+        let (stack_out, from_stack) = mpsc::channel(64);
+        let stack = crate::netstack::spawn(
+            "172.16.0.2",
+            "2606:4700:110:8a36::1",
+            1280,
+            stack_in,
+            stack_out,
+        )
+        .unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(serve_with_access(listener, stack, access));
+        struct Running(
+            tokio::task::JoinHandle<Result<()>>,
+            mpsc::Sender<Vec<u8>>,
+            mpsc::Receiver<Vec<u8>>,
+        );
+        impl Drop for Running {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+        (address, Running(server, to_stack, from_stack))
+    }
+
+    async fn exchange(address: SocketAddr, request: &[u8]) -> Vec<u8> {
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(request).await.unwrap();
+        let mut answer = Vec::new();
+        let _ = tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut answer)).await;
+        answer
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_socks_port_asks_an_http_client_for_the_same_password() {
+        let (address, _running) = mixed_port(guarded()).await;
+
+        let bare = exchange(
+            address,
+            b"CONNECT example.com:443 HTTP/1.1\r\nHost: example.com\r\n\r\n",
+        )
+        .await;
+        assert!(
+            bare.starts_with(b"HTTP/1.1 407 "),
+            "{}",
+            String::from_utf8_lossy(&bare)
+        );
+        assert!(String::from_utf8_lossy(&bare).contains("Proxy-Authenticate: Basic"));
+
+        let wrong = format!(
+            "CONNECT example.com:443 HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            basic("phone:guess")
+        );
+        assert!(exchange(address, wrong.as_bytes())
+            .await
+            .starts_with(b"HTTP/1.1 407 "));
+
+        // Past the password, a request no proxy can serve is told so: the 400
+        // proves the check let it through, without a tunnel to dial.
+        let signed_in = format!(
+            "GET /x HTTP/1.1\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            basic("phone:s3cret:pw")
+        );
+        let answer = exchange(address, signed_in.as_bytes()).await;
+        assert!(
+            answer.starts_with(b"HTTP/1.1 400 "),
+            "{}",
+            String::from_utf8_lossy(&answer)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_same_port_still_speaks_socks5() {
+        let (address, _running) = mixed_port(guarded()).await;
+        let mut client = TcpStream::connect(address).await.unwrap();
+        client.write_all(&[VER, 1, AUTH_USERPASS]).await.unwrap();
+        let mut reply = [0u8; 2];
+        client.read_exact(&mut reply).await.unwrap();
+        assert_eq!(reply, [VER, AUTH_USERPASS]);
+
+        let (open, _open_running) = mixed_port(Access::default()).await;
+        assert!(answers(open, Duration::from_secs(2)).await);
     }
 }
 

@@ -816,7 +816,7 @@ internal fun ProxyModeNotice(address: String, onCopy: () -> Unit, modifier: Modi
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Column(Modifier.weight(1f).padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("SOCKS5", style = AetherTheme.type.Label, color = colors.text2)
+                        Text("SOCKS5 · HTTP", style = AetherTheme.type.Label, color = colors.text2)
                         androidx.compose.foundation.text.selection.SelectionContainer {
                             Text(address, modifier = Modifier.testTag("proxy-listener-address"),
                                 style = AetherTheme.type.Data.copy(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr),
