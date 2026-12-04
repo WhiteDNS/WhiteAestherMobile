@@ -1,91 +1,227 @@
-name: Release
-run-name: Release ${{ inputs.tag || github.ref_name }}
+name: Android CI and Release
+run-name: ${{ format('{0} · {1}', github.event_name == 'workflow_dispatch' && inputs.operation || (github.ref_type == 'tag' && 'release' || 'verify'), inputs.tag || github.head_ref || github.ref_name) }}
 
-# Tags only. Cutting a release is `git tag v1.2.3 && git push origin v1.2.3`
-# and nothing else; pushing to main never publishes anything.
 on:
+  pull_request:
   push:
+    branches: ["main"]
     tags: ["v*"]
+    paths-ignore:
+      - "**/*.md"
+      - "docs/**"
+      - ".gitattributes"
+      - ".github/dependabot.yml"
+      - ".github/scripts/check-masque-certificates.py"
+      - ".github/scripts/test-masque-certificates.py"
+      - ".github/workflows/masque-certificate.yml"
   workflow_dispatch:
     inputs:
-      tag:
-        description: Existing release or preview tag, for example v1.0.0 or preview-1.0.0-test.1
+      operation:
+        description: What to run
+        type: choice
+        options: [verify, release, fdroid]
+        default: verify
         required: true
+      tag:
+        description: Release or F-Droid tag, for example v1.6.2 or preview-1.6.2-test.1
+        type: string
       quiet:
-        description: >-
-          Publish as a prerelease, so the app does not offer it to anyone yet.
-          The update check reads /releases/latest, which skips prereleases.
+        description: Publish the release as a prerelease
         type: boolean
         default: false
       draft:
-        description: >-
-          Build from the branch this runs on and attach everything to a draft
-          release. Nobody is offered a draft; the tag is created when the draft
-          is published by hand.
+        description: Build a draft from the selected branch without creating a tag
         type: boolean
         default: false
 
 permissions:
   contents: read
 
-# Deliberately no cancel-in-progress: cancelling half way through leaves a
-# release with some assets uploaded and others missing.
 concurrency:
-  group: release-${{ github.ref }}
+  group: >-
+    ${{ ((github.event_name == 'push' && github.ref_type == 'tag') ||
+         (github.event_name == 'workflow_dispatch' && inputs.operation == 'release')) &&
+        format('release-refs/tags/{0}', inputs.tag || github.ref_name) ||
+        format('android-check-{0}-{1}', github.event_name, github.ref) }}
+  cancel-in-progress: >-
+    ${{ github.ref_type != 'tag' &&
+        (github.event_name != 'workflow_dispatch' || inputs.operation == 'verify') }}
 
 env:
   ANDROID_BUILD_TOOLS: "36.0.0"
 
 jobs:
-  # Publishing a draft creates its tag, and that tag push starts this workflow
-  # again. The draft's assets are the ones that were checked before publishing;
-  # rebuilding would replace them, so a tag that already has a release with
-  # assets skips the build and lets the run succeed for the F-Droid workflow.
-  check:
-    name: Decide whether to build
+  plan:
+    name: Select the jobs for this run
     runs-on: ubuntu-latest
     outputs:
-      build: ${{ steps.existing.outputs.build }}
+      mode: ${{ steps.plan.outputs.mode }}
+      build: ${{ steps.plan.outputs.build }}
+      tag: ${{ steps.plan.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      version_code: ${{ steps.plan.outputs.version_code }}
+      checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
     steps:
-      - id: existing
+      - id: plan
         shell: bash
         env:
+          EVENT: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          REQUESTED_OPERATION: ${{ inputs.operation }}
+          REQUESTED_TAG: ${{ inputs.tag }}
+          DRAFT: ${{ inputs.draft }}
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          tag="${{ inputs.tag || github.ref_name }}"
-          assets=$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json assets -q '.assets | length' 2>/dev/null || echo 0)
-          if [[ "${{ github.event_name }}" == "push" && "$assets" -gt 0 ]]; then
-            echo "Release $tag already has its assets; not rebuilding."
-            echo "build=false" >> "$GITHUB_OUTPUT"
+          mode=verify
+          tag=
+          if [[ "$EVENT" == workflow_dispatch ]]; then
+            mode="$REQUESTED_OPERATION"
+            tag="$REQUESTED_TAG"
+          elif [[ "$EVENT" == push && "$REF_TYPE" == tag ]]; then
+            mode=release
+            tag="$REF_NAME"
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+
+          case "$mode" in
+            verify)
+              echo "build=true" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            fdroid)
+              if [[ -z "$tag" ]] || ! git check-ref-format "refs/tags/$tag"; then
+                echo "::error::Enter an existing release tag for F-Droid."
+                exit 1
+              fi
+              printf 'tag=%s\nbuild=false\n' "$tag" >> "$GITHUB_OUTPUT"
+              exit 0
+              ;;
+            release) ;;
+            *) echo "::error::Unknown Android workflow operation."; exit 1 ;;
+          esac
+
+          if [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ||
+                "$tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
+            version="${BASH_REMATCH[1]}"
           else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+            echo "::error::Enter a release tag such as v1.6.2 or preview-1.6.2-test.1."
+            exit 1
           fi
 
-  publish:
-    name: Build signed APKs and publish the release
-    needs: check
-    if: needs.check.outputs.build == 'true'
+          checkout_ref="refs/tags/$tag"
+          if [[ "$DRAFT" == true || "$EVENT" == push ]]; then
+            checkout_ref="$GITHUB_SHA"
+          fi
+
+          # Keep the run-number sequence of release.yml for Android versionCode.
+          printf 'tag=%s\nversion=%s\nversion_code=%s\ncheckout_ref=%s\n' \
+            "$tag" "$version" "$((100000 + GITHUB_RUN_NUMBER))" "$checkout_ref" >> "$GITHUB_OUTPUT"
+
+          # Publishing an already built draft can create the tag. Reuse its complete assets.
+          build=true
+          if [[ "$EVENT" == push ]]; then
+            assets="$(gh release view "$tag" --repo "$GITHUB_REPOSITORY" --json isDraft,assets \
+              --jq 'select(.isDraft == false) | .assets[].name' 2>/dev/null || true)"
+            if grep -Fxq SHA256SUMS <<< "$assets"; then
+              build=false
+              for asset in armeabi-v7a.apk arm64-v8a.apk x86_64.apk universal.apk bundle.aab; do
+                grep -Fxq "WhiteAestherMobile-$version-$asset" <<< "$assets" || build=true
+              done
+            fi
+            if [[ "$build" == false ]]; then
+              echo "Release $tag already has all required assets."
+            fi
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
+  android:
+    name: ${{ needs.plan.outputs.mode == 'release' && 'Test and build signed APKs and bundle' || 'Test and build preview APK' }}
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v7
         with:
-          # A draft has no tag yet: it builds the branch it was started on.
-          ref: ${{ inputs.draft && github.sha || inputs.tag || github.ref }}
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+          persist-credentials: false
 
       - uses: ./.github/actions/android-toolchain
+        with:
+          rust-components: rustfmt, clippy
+
+      - name: Check Rust formatting
+        run: |
+          cargo fmt --manifest-path native/aether/aether/Cargo.toml --check
+          cargo fmt --manifest-path native/android-bridge/Cargo.toml --check
+
+      - name: Test and lint the native bridge
+        run: |
+          # Engine tests include local TLS/DNS servers and process-wide settings.
+          cargo test --manifest-path native/aether/aether/Cargo.toml --locked --lib -- --test-threads=1
+          cargo test --manifest-path native/android-bridge/Cargo.toml --locked
+          cargo clippy --manifest-path native/android-bridge/Cargo.toml --locked --all-targets -- -D warnings
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version: "1.25"
+          cache: false
+
+      - name: Build the exit chain engine
+        shell: pwsh
+        run: |
+          ./native/chain/setup.ps1
+          ./native/chain/build.ps1
+
+      - name: Fetch the Psiphon server list
+        shell: pwsh
+        run: ./native/psiphon/setup.ps1
+
+      - name: Build the pluggable transports
+        shell: pwsh
+        run: |
+          ./native/tor/setup.ps1
+          ./native/tor/build.ps1
+
+      - name: Build the Worker engine
+        shell: pwsh
+        run: ./native/xray/build.ps1
+
+      - name: Verify Worker engine modes and browser bridge
+        shell: pwsh
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go -C native/xray build -mod=readonly -trimpath -ldflags '-s -w -checklinkname=0' -o ../../build/worker-engine-test github.com/xtls/xray-core/main
+          if ($LASTEXITCODE -ne 0) { throw 'Worker host build failed' }
+          python3 tools/test_worker_engine.py build/worker-engine-test app/build/worker-config-test
+          if ($LASTEXITCODE -ne 0) { throw 'Worker engine checks failed' }
 
       - name: Require an unexpired MASQUE certificate pin
+        if: needs.plan.outputs.mode == 'release'
         run: |
           rustc --test native/aether/aether/src/consts.rs -o "$RUNNER_TEMP/masque-pins"
           if ! "$RUNNER_TEMP/masque-pins" --ignored --exact tests::release_requires_unexpired_masque_pin; then
             python3 .github/scripts/check-masque-certificates.py "$RUNNER_TEMP/masque-pins" 0
           fi
 
+      - name: Test, lint and package Android
+        if: needs.plan.outputs.mode == 'verify'
+        run: >-
+          ./gradlew
+          testPreviewDebugUnitTest
+          lintPreviewDebug
+          assemblePreviewDebug
+          assemblePreviewDebugAndroidTest
+
+      - name: Test and lint Android
+        if: needs.plan.outputs.mode == 'release'
+        run: ./gradlew testStableDebugUnitTest lintStableRelease
+
       - name: Restore the signing key
+        if: needs.plan.outputs.mode == 'release'
         shell: bash
         env:
           KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -113,10 +249,13 @@ jobs:
             }
 
           store_password="$(printf '%s' "$KEYSTORE_PASSWORD" | tr -d '[:cntrl:]')"
+          key_alias="$(printf '%s' "$KEY_ALIAS" | tr -d '[:cntrl:]')"
+          key_password="$(printf '%s' "$KEY_PASSWORD" | tr -d '[:cntrl:]')"
+          printf '::add-mask::%s\n' "$store_password" "$key_alias" "$key_password"
           {
-            echo "STORE_PASSWORD=${store_password}"
-            echo "KEY_ALIAS_CLEAN=$(printf '%s' "$KEY_ALIAS" | tr -d '[:cntrl:]')"
-            echo "KEY_PASSWORD_CLEAN=$(printf '%s' "$KEY_PASSWORD" | tr -d '[:cntrl:]')"
+            echo "STORE_PASSWORD=$store_password"
+            echo "KEY_ALIAS_CLEAN=$key_alias"
+            echo "KEY_PASSWORD_CLEAN=$key_password"
           } >> "$GITHUB_ENV"
 
           # Prove the keystore and password agree now, with a readable message,
@@ -127,82 +266,17 @@ jobs:
             exit 1
           fi
 
-      # A tag build verifies itself rather than trusting that main was green.
-      # Nothing is published unless these pass.
-      - name: Test the native bridge
-        run: |
-          cargo test --manifest-path native/aether/aether/Cargo.toml --locked --lib -- --test-threads=1
-          cargo test --manifest-path native/android-bridge/Cargo.toml --locked
-
-      # AGP only generates unit-test tasks for the testBuildType, which is
-      # debug, so there is no testStableReleaseUnitTest to run. The sources
-      # under test are the same; lint is what runs against the release variant.
-      - name: Test and lint Android
-        run: ./gradlew testStableDebugUnitTest lintStableRelease
-
-      - name: Resolve the version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ inputs.tag || github.ref_name }}"
-          if [[ "$tag" =~ ^v([0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.-]+)?)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-          elif [[ "$tag" =~ ^preview-([0-9]+\.[0-9]+\.[0-9]+-[0-9A-Za-z.-]+)$ ]]; then
-            name="${BASH_REMATCH[1]}"
-          else
-            echo "::error::Tag '$tag' is not a release or preview version."
-            exit 1
-          fi
-          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
-          echo "name=${name}" >> "$GITHUB_OUTPUT"
-          echo "code=$((100000 + GITHUB_RUN_NUMBER))" >> "$GITHUB_OUTPUT"
-
-      # The exit chain's engine is Go and is not built by Gradle: it needs its
-      # own toolchain and takes minutes. Gradle only packages whatever it finds
-      # staged, so without this the release would produce APKs that install and
-      # run with the feature quietly missing.
-      - uses: actions/setup-go@v7
-        with:
-          go-version: "1.25"
-          # Nothing to key a cache on: the core is fetched by the next step, so
-          # its go.sum does not exist yet. A wrong key is worse than no cache.
-          cache: false
-
-      - name: Build the exit chain engine
-        shell: pwsh
-        run: |
-          ./native/chain/setup.ps1
-          ./native/chain/build.ps1
-
-      # Data, not code, and not committed for the same reasons the chain's
-      # source is not. A release built without it ships a Psiphon carrier that
-      # reports its list missing the first time somebody taps connect.
-      - name: Fetch the Psiphon server list
-        shell: pwsh
-        run: ./native/psiphon/setup.ps1
-
-      # Tor's pluggable transports. Go again, and the same toolchain the chain
-      # step above installed. Without them Tor still runs and only its bridge
-      # modes are unavailable, which is a worse release than it needs to be on
-      # exactly the networks Tor is wanted for.
-      - name: Build the pluggable transports
-        shell: pwsh
-        run: |
-          ./native/tor/setup.ps1
-          ./native/tor/build.ps1
-
-      - name: Build the Worker engine
-        shell: pwsh
-        run: ./native/xray/build.ps1
-
       - name: Build signed APKs and bundle
+        if: needs.plan.outputs.mode == 'release'
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_CODE: ${{ needs.plan.outputs.version_code }}
         run: |
           set -euo pipefail
           args=(
-            "-PWHITEAESTHER_VERSION_NAME=${{ steps.version.outputs.name }}"
-            "-PWHITEAESTHER_VERSION_CODE=${{ steps.version.outputs.code }}"
+            "-PWHITEAESTHER_VERSION_NAME=$RELEASE_VERSION"
+            "-PWHITEAESTHER_VERSION_CODE=$RELEASE_CODE"
             "-PWHITEAESTHER_KEYSTORE_PATH=$RUNNER_TEMP/release.jks"
             "-PWHITEAESTHER_KEYSTORE_PASSWORD=$STORE_PASSWORD"
             "-PWHITEAESTHER_KEY_ALIAS=$KEY_ALIAS_CLEAN"
@@ -211,16 +285,63 @@ jobs:
           ./gradlew assembleStableRelease "${args[@]}"
           ./gradlew bundleStableRelease -PWHITEAESTHER_DISABLE_ABI_SPLITS=true "${args[@]}"
 
-      - name: Verify signatures and collect assets
+      - name: Verify APKs, native engines and VPN manifest
         shell: bash
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          set -euo pipefail
+          apk_dir=app/build/outputs/apk/preview/debug
+          prefix=app-preview
+          suffix=debug
+          if [[ "$MODE" == release ]]; then
+            apk_dir=app/build/outputs/apk/stable/release
+            prefix=app-stable
+            suffix=release
+          fi
+          aapt2="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS/aapt2"
+          ndk="$ANDROID_HOME/ndk/29.0.14206865"
+          engines=(libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake)
+
+          for split in armeabi-v7a arm64-v8a x86_64 universal; do
+            apk="$apk_dir/$prefix-$split-$suffix.apk"
+            test -f "$apk"
+            entries="$(jar tf "$apk")"
+            python3 tools/verify_native_dependencies.py --ndk "$ndk" "$apk"
+            grep -Fxq "assets/psiphon_server_entries.txt" <<< "$entries"
+            if grep -Eq 'lib(quiche|boringtun.*)\.so' <<< "$entries"; then
+              echo "::error::Unexpected dynamically linked engine in $apk."
+              exit 1
+            fi
+
+            abis=("$split")
+            [[ "$split" != universal ]] || abis=(armeabi-v7a arm64-v8a x86_64)
+            for lib in "${engines[@]}"; do
+              for abi in "${abis[@]}"; do
+                grep -Fxq "lib/$abi/$lib.so" <<< "$entries"
+              done
+              test "$(grep -Ec "^lib/[^/]+/$lib\.so$" <<< "$entries")" -eq "${#abis[@]}"
+            done
+            if [[ "$split" != universal ]]; then
+              manifest="$("$aapt2" dump xmltree --file AndroidManifest.xml "$apk")"
+              grep -Fq 'AetherVpnService' <<< "$manifest"
+            fi
+          done
+
+      - name: Verify signatures and collect assets
+        if: needs.plan.outputs.mode == 'release'
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          RELEASE_CODE: ${{ needs.plan.outputs.version_code }}
         run: |
           set -euo pipefail
           mkdir release-assets
-          base="WhiteAestherMobile-${{ steps.version.outputs.name }}"
+          base="WhiteAestherMobile-$RELEASE_VERSION"
           apk_dir="app/build/outputs/apk/stable/release"
           signer="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/apksigner"
           aapt="${ANDROID_HOME}/build-tools/${ANDROID_BUILD_TOOLS}/aapt"
-          universal_code=$((${{ steps.version.outputs.code }} * 10))
+          universal_code=$((RELEASE_CODE * 10))
           declare -A abi_codes=([armeabi-v7a]=1 [arm64-v8a]=2 [x86_64]=4)
 
           for abi in armeabi-v7a arm64-v8a x86_64; do
@@ -230,24 +351,6 @@ jobs:
             badging="$("$aapt" dump badging "$apk")"
             grep -Fq "versionCode='$((universal_code + abi_codes[$abi]))'" <<< "$badging"
             grep -Eq "^native-code: '$abi'[[:space:]]*$" <<< "$badging"
-            python3 tools/verify_native_dependencies.py \
-              --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$apk"
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_core.so"
-            test "$(jar tf "$apk" | grep -c '^lib/.*/libwhiteaesther_core\.so$')" -eq 1
-            # An APK missing this installs and runs perfectly, with the exit
-            # chain simply reporting itself unavailable. That is the one failure
-            # nobody would notice before users did.
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaestherchain.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libwhiteaesther_xray.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libgojni.so"
-            jar tf "$apk" | grep -qF "assets/psiphon_server_entries.txt"
-            # Tor and both of its transports. A transport that did not make it
-            # into the APK is a bridge mode that fails on a phone which has
-            # already installed the build.
-            jar tf "$apk" | grep -F "lib/${abi}/libtor.so"
-            jar tf "$apk" | grep -F "lib/${abi}/liblyrebird.so"
-            jar tf "$apk" | grep -F "lib/${abi}/libsnowflake.so"
-            test "$(jar tf "$apk" | grep -c '^lib/.*/libwhiteaestherchain\.so$')" -eq 1
             cp "$apk" "release-assets/${base}-${abi}.apk"
           done
 
@@ -256,18 +359,6 @@ jobs:
           "$signer" verify --verbose "$universal"
           badging="$("$aapt" dump badging "$universal")"
           grep -Fq "versionCode='$universal_code'" <<< "$badging"
-          python3 tools/verify_native_dependencies.py \
-            --ndk "${ANDROID_HOME}/ndk/29.0.14206865" "$universal"
-          # Every engine, once per ABI. The per-ABI loop above checks the
-          # split builds; this is the one people download when they are not
-          # sure which phone they have, and it is assembled separately -- a
-          # library that reached the splits and not this one is a carrier that
-          # fails only for the users least able to say why.
-          for lib in libwhiteaesther_core libwhiteaestherchain libwhiteaesther_xray libgojni libtor liblyrebird libsnowflake; do
-            test "$(jar tf "$universal" | grep -c "^lib/.*/${lib}\.so$")" -eq 3
-          done
-          jar tf "$universal" | grep -qF "assets/psiphon_server_entries.txt"
-
           # Names that only native code knows about, and that R8 therefore has
           # every reason to rename or drop. This is the check the split-APK
           # loop above cannot make: every library was present in 1.4.0 and Tor
@@ -299,33 +390,237 @@ jobs:
 
           cd release-assets && sha256sum ./*.apk ./*.aab > SHA256SUMS
 
+      - name: Upload preview APK and reports
+        if: needs.plan.outputs.mode == 'verify'
+        uses: actions/upload-artifact@v7
+        with:
+          name: whiteaesther-preview
+          path: |
+            app/build/outputs/apk/preview/debug/*.apk
+            app/build/reports/tests/
+            app/build/reports/lint-results-previewDebug.html
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+      - name: Save verified release assets
+        if: needs.plan.outputs.mode == 'release'
+        uses: actions/upload-artifact@v7
+        with:
+          name: android-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  design:
+    name: Verify design prototype
+    needs: plan
+    if: needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.plan.outputs.checkout_ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: design/package-lock.json
+
+      - run: npm --prefix design ci
+
+      - name: Verify Worker parser and relay recovery
+        run: node tools/test_worker.mjs
+
+      - name: Source must stay pure ASCII
+        # The published page cannot declare a charset, so a multi-byte
+        # character renders as mojibake rather than the glyph intended.
+        run: |
+          node -e "const n=[...require('fs').readFileSync('design/src.html','utf8')].filter(c=>c.codePointAt(0)>127).length; if (n) { console.error('design/src.html has ' + n + ' non-ASCII characters'); process.exit(1) }"
+
+      - name: Committed prototype must match its source
+        run: |
+          node design/build.mjs
+          git diff --exit-code -- design/index.html
+
+  publish:
+    name: Publish signed Android release
+    needs: [plan, android, design]
+    if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.build == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: android-release-assets
+          path: release-assets
+
       - name: Publish the release
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          VERSION: ${{ needs.plan.outputs.version }}
+          QUIET: ${{ inputs.quiet }}
+          DRAFT: ${{ inputs.draft }}
         run: |
           set -euo pipefail
-          tag="${{ steps.version.outputs.tag }}"
-          # A prerelease is how a build gets published without being offered:
-          # the app checks /releases/latest, and that endpoint skips them. Set
-          # at creation rather than edited afterwards, because "create it, then
-          # quickly hide it" is a race against every phone that checks in
-          # between.
-          quiet=""
-          if [[ "${{ inputs.quiet }}" == "true" || "$tag" == preview-* || "${{ steps.version.outputs.name }}" == *-* ]]; then
-            quiet="--prerelease --latest=false"
+          (cd release-assets && sha256sum --check SHA256SUMS)
+          quiet=()
+          if [[ "$QUIET" == true || "$TAG" == preview-* || "$VERSION" == *-* ]]; then
+            quiet=(--prerelease --latest=false)
           fi
-          if [[ "${{ inputs.draft }}" == "true" ]]; then
-            # --target rather than --verify-tag: the tag does not exist until
-            # the draft is published, which is what keeps it from being offered.
-            gh release create "$tag" release-assets/* --draft --target "$GITHUB_SHA" \
-              --generate-notes --title "WhiteAestherMobile $tag" $quiet
-          elif gh release view "$tag" >/dev/null 2>&1; then
-            if [[ -n "$quiet" ]]; then
-              gh release edit "$tag" $quiet
+          if [[ "$DRAFT" == true ]]; then
+            gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+              --draft --target "$GITHUB_SHA" --generate-notes --title "WhiteAestherMobile $TAG" "${quiet[@]}"
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if (( ${#quiet[@]} )); then
+              gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" "${quiet[@]}"
             fi
-            gh release upload "$tag" release-assets/* --clobber
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
           else
-            gh release create "$tag" release-assets/* \
-              --verify-tag --generate-notes --title "WhiteAestherMobile $tag" $quiet
+            gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --generate-notes --title "WhiteAestherMobile $TAG" "${quiet[@]}"
           fi
+
+  fdroid:
+    name: Build and publish the F-Droid index
+    needs: [plan, publish]
+    if: >-
+      ${{ !cancelled() && needs.plan.result == 'success' &&
+          (needs.plan.outputs.mode == 'fdroid' ||
+           (needs.plan.outputs.mode == 'release' && !inputs.draft &&
+            (needs.publish.result == 'success' || needs.plan.outputs.build == 'false'))) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    concurrency:
+      group: fdroid-repo
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    steps:
+      - name: Is publishing configured
+        id: configured
+        shell: bash
+        env:
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+          MODE: ${{ needs.plan.outputs.mode }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in FDROID_KEYSTORE_BASE64 FDROID_KEYSTORE_PASSWORD FDROID_KEY_ALIAS; do
+            [[ -n "${!name:-}" ]] || missing="$missing $name"
+          done
+          if [[ -n "$missing" ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=F-Droid repository not published::No repository was \
+            published because these secrets are not set:$missing. See docs/FDROID.md \
+            to turn this on; nothing else about the release is affected."
+            exit 0
+          fi
+          state="$(gh release view --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease \
+            -q '"\(.isDraft) \(.isPrerelease)"' -- "$TAG" 2>/dev/null || echo missing)"
+          if [[ "$state" != "false "* ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=F-Droid repository not published::$TAG is not a published release."
+            exit 0
+          fi
+          # A prerelease is published without being offered: the app's update
+          # check skips it, so this repository must too, or every F-Droid client
+          # is offered it. The manual F-Droid operation can still publish it.
+          if [[ "$state" == "false true" && "$MODE" != fdroid ]]; then
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+            echo "::notice title=F-Droid repository not published::$TAG is a prerelease."
+            exit 0
+          fi
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
+      - name: Install fdroidserver
+        if: steps.configured.outputs.ready == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fdroidserver
+
+      - name: Fetch the release APKs
+        if: steps.configured.outputs.ready == 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          echo "Publishing $TAG"
+          mkdir -p fdroid/repo
+          # This optional single-app repo uses the universal APK. The shared
+          # WhiteDNS F-Droid repo publishes the architecture-specific APKs.
+          gh release download --repo "$GITHUB_REPOSITORY" --pattern '*-universal.apk' --dir fdroid/repo -- "$TAG"
+          ls -l fdroid/repo
+
+      - name: Restore the repository signing key
+        if: steps.configured.outputs.ready == 'true'
+        shell: bash
+        env:
+          FDROID_KEYSTORE_BASE64: ${{ secrets.FDROID_KEYSTORE_BASE64 }}
+        run: |
+          set -euo pipefail
+          # Present by now, so this failing is a real failure: a secret that was
+          # set and cannot be decoded. A secret pasted from Windows can arrive
+          # with a trailing carriage return, and base64 holds no whitespace.
+          if ! printf '%s' "$FDROID_KEYSTORE_BASE64" | tr -d '[:space:]' \
+              | base64 -d > fdroid/keystore.p12 2>/dev/null; then
+            echo "::error::FDROID_KEYSTORE_BASE64 is not valid base64. Re-set it from the .p12 file."
+            exit 1
+          fi
+
+      - name: Build the index
+        if: steps.configured.outputs.ready == 'true'
+        shell: bash
+        env:
+          FDROID_KEYSTORE_PASSWORD: ${{ secrets.FDROID_KEYSTORE_PASSWORD }}
+          FDROID_KEY_ALIAS: ${{ secrets.FDROID_KEY_ALIAS }}
+        run: |
+          set -euo pipefail
+          cd fdroid
+          cat > config.yml <<'CONFIG'
+          repo_url: https://whitedns.github.io/WhiteAestherMobile/fdroid/repo
+          repo_name: WhiteAesther
+          repo_description: >-
+            Official builds of WhiteAesther, signed with the project's own key.
+            The same APKs published on GitHub Releases.
+          archive_older: 0
+          CONFIG
+          {
+            echo "keystore: $PWD/keystore.p12"
+            echo "repo_keyalias: $FDROID_KEY_ALIAS"
+            echo "keystorepass: $FDROID_KEYSTORE_PASSWORD"
+            echo "keypass: $FDROID_KEYSTORE_PASSWORD"
+          } >> config.yml
+          chmod 600 config.yml
+          fdroid update --create-metadata --pretty --verbose
+          # The key must never reach Pages.
+          rm -f keystore.p12 config.yml
+
+      - uses: actions/configure-pages@v6
+        if: steps.configured.outputs.ready == 'true'
+
+      - uses: actions/upload-pages-artifact@v5
+        if: steps.configured.outputs.ready == 'true'
+        with:
+          path: fdroid
+
+      - uses: actions/deploy-pages@v5
+        if: steps.configured.outputs.ready == 'true'
