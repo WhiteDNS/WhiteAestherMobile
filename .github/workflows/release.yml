@@ -201,17 +201,17 @@ jobs:
         if: needs.plan.outputs.mode == 'verify'
         run: >-
           ./gradlew
-          testPreviewDebugUnitTest
+          testPreviewDebugUnitTest --rerun
           lintPreviewDebug
           assemblePreviewDebug
           assemblePreviewDebugAndroidTest
 
       - name: Test and lint Android
         if: needs.plan.outputs.mode == 'release'
-        run: ./gradlew testStableDebugUnitTest lintStableRelease
+        run: ./gradlew testStableDebugUnitTest --rerun lintStableRelease
 
       - name: Verify Worker engine modes and browser bridge
-        # WorkerConfigTest generates the configs during the Gradle unit tests above.
+        # WorkerConfigTest generates the configs, so the unit test tasks must run even with a warm cache.
         shell: pwsh
         env:
           GOTOOLCHAIN: auto
