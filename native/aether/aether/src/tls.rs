@@ -46,6 +46,7 @@ extern "C" {
 
     fn SSL_set1_groups_list(ssl: *mut c_void, groups: *const c_char) -> c_int;
 
+    fn SSL_get_group_id(ssl: *const c_void) -> u16;
     fn SSL_get_group_name(group_id: u16) -> *const c_char;
 
     // boring wraps this one only with its own type of signature algorithm, which takes none
@@ -98,6 +99,9 @@ type CertDecompressFn =
 
 /// The groups of the fingerprint, in order, unless --tls-groups names others.
 const CHROME_GROUPS: &str = "P-256:X25519:P-384";
+
+const MASQUE_GROUPS: &str = "X25519MLKEM768:P256Kyber768Draft00:X25519:P-256:P-384";
+const MASQUE_PQ_GROUPS: &str = "X25519MLKEM768:P256Kyber768Draft00";
 
 /// The TLS 1.2 cipher suites of the fingerprint unless --tls-ciphers names others: Chrome's
 /// own rule, which BoringSSL orders as it does for Chrome, AES-GCM before ChaCha20 on
@@ -297,15 +301,35 @@ impl Fingerprint {
         }
     }
 
+    pub(crate) fn masque() -> Self {
+        let mut fingerprint = Self::configured();
+        if fingerprint.key_shares.is_none() && listed("AETHER_TLS_GROUPS").is_none() {
+            fingerprint.groups = if std::env::var("AETHER_MASQUE_PQ_ONLY").as_deref() == Ok("1") {
+                MASQUE_PQ_GROUPS
+            } else {
+                MASQUE_GROUPS
+            }
+            .to_string();
+        }
+        fingerprint
+    }
+
     /// Gives `builder` the fingerprint, offering `alpn`, in wire format: TLS 1.2 and 1.3, the
     /// groups, the extensions in a new order on each handshake, signed certificate timestamps
     /// and OCSP asked for, GREASE unless it is off, and the TLS 1.2 suites, Chrome's unless the
     /// cipher list names others. Certificate verification is selected by the caller.
     pub fn apply(&self, builder: &mut SslContextBuilder, alpn: &[u8]) -> Result<()> {
         let tls = |error: boring::error::ErrorStack| AetherError::Tls(error.to_string());
-        builder
-            .set_min_proto_version(Some(SslVersion::TLS1_2))
-            .map_err(tls)?;
+        let minimum = if self.groups.split(':').all(|group| {
+            ["X25519MLKEM768", "P256Kyber768Draft00", "P256Kyber768D00"]
+                .iter()
+                .any(|name| group.eq_ignore_ascii_case(name))
+        }) {
+            SslVersion::TLS1_3
+        } else {
+            SslVersion::TLS1_2
+        };
+        builder.set_min_proto_version(Some(minimum)).map_err(tls)?;
         builder
             .set_max_proto_version(Some(SslVersion::TLS1_3))
             .map_err(tls)?;
@@ -865,16 +889,36 @@ const ALPN_H3_WIRE: &[u8] = b"\x02h3";
 /// connection, see `Fingerprint::prepare`; `build_config` set up the rest.
 pub fn prepare_quic(conn: &mut quiche::Connection) -> Result<()> {
     let ssl: &mut SslRef = conn.as_mut();
-    Fingerprint::configured().prepare(ssl, ALPN_H3_WIRE)
+    Fingerprint::masque().prepare(ssl, ALPN_H3_WIRE)
+}
+
+pub(crate) fn negotiated_group(ssl: &SslRef) -> String {
+    // BoringSSL returns a static name, or null when no group was negotiated.
+    let name = unsafe { SSL_get_group_name(SSL_get_group_id(ssl.as_ptr().cast())) };
+    if name.is_null() {
+        return "none".to_string();
+    }
+    unsafe { CStr::from_ptr(name) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+pub(crate) fn negotiated_post_quantum(ssl: &SslRef) -> bool {
+    // X25519MLKEM768 (RFC 10024) and Cloudflare's P256Kyber768Draft00.
+    matches!(
+        unsafe { SSL_get_group_id(ssl.as_ptr().cast()) },
+        0x11ec | 0xfe32
+    )
 }
 
 /// The variables of the options the handshakes are made with: those of the fingerprint, and
 /// for MASQUE --masque-sni and the carrier.
 #[cfg(test)]
-const OPTION_VARIABLES: [&str; 18] = [
+const OPTION_VARIABLES: [&str; 19] = [
     "AETHER_TLS_CIPHERS",
     "AETHER_TLS13_CIPHERS",
     "AETHER_TLS_GROUPS",
+    "AETHER_MASQUE_PQ_ONLY",
     "AETHER_TLS_KEY_SHARES",
     "AETHER_DISABLE_GREASE",
     "AETHER_ENABLE_GREASE_SIGALGS",
@@ -995,7 +1039,7 @@ pub fn build_config(params: &TlsParams) -> Result<quiche::Config> {
     let mut alpn = Vec::with_capacity(consts::ALPN_H3.len() + 1);
     alpn.push(consts::ALPN_H3.len() as u8);
     alpn.extend_from_slice(consts::ALPN_H3);
-    Fingerprint::configured().apply(&mut builder, &alpn)?;
+    Fingerprint::masque().apply(&mut builder, &alpn)?;
     // QUIC carries TLS 1.3 alone, so the TLS 1.2 suites of --tls-ciphers never show here.
     builder
         .set_min_proto_version(Some(SslVersion::TLS1_3))
@@ -2329,6 +2373,127 @@ mod tests {
         config.set_verify_hostname(false);
         client.prepare(&mut config, alpn).unwrap();
         config
+    }
+
+    #[tokio::test]
+    async fn masque_negotiates_hybrid_or_classical_with_the_group_the_server_supports() {
+        let _options = hold_options().await;
+        let client = Fingerprint::masque();
+        let pair = crate::account::generate_masque_keypair().unwrap();
+        let cert = X509::from_pem(&pair.cert_pem).unwrap();
+        let key = PKey::private_key_from_pem(&pair.key_pem).unwrap();
+
+        for group in ["X25519MLKEM768", "P256Kyber768Draft00", "P-256"] {
+            let mut builder =
+                boring::ssl::SslAcceptor::mozilla_intermediate_v5(SslMethod::tls()).unwrap();
+            builder.set_certificate(&cert).unwrap();
+            builder.set_private_key(&key).unwrap();
+            builder.set_curves_list(group).unwrap();
+            let acceptor = builder.build();
+            let config = fixture_tls(&client, b"\x02h2", &pair.cert_pem);
+            let (client_io, server_io) = tokio::io::duplex(4096);
+            let (client_stream, server_stream) = tokio::join!(
+                tokio_boring::connect(config, "localhost", client_io),
+                tokio_boring::accept(&acceptor, server_io),
+            );
+            let client_stream = client_stream.unwrap();
+            assert!(negotiated_group(client_stream.ssl()).eq_ignore_ascii_case(group));
+            assert_eq!(
+                negotiated_post_quantum(client_stream.ssl()),
+                group != "P-256"
+            );
+            assert!(negotiated_group(server_stream.unwrap().ssl()).eq_ignore_ascii_case(group));
+        }
+
+        std::env::set_var("AETHER_MASQUE_PQ_ONLY", "1");
+        assert_eq!(Fingerprint::masque().groups, MASQUE_PQ_GROUPS);
+        assert_eq!(Fingerprint::configured().groups, CHROME_GROUPS);
+        let strict = hello_of(&Fingerprint::masque()).await;
+        assert_eq!(strict.groups(), [0x11ec, 0xfe32]);
+        assert_eq!(strict.versions(), [0x0304]);
+
+        std::env::set_var("AETHER_TLS_GROUPS", "X25519");
+        assert_eq!(Fingerprint::masque().groups, "X25519");
+        std::env::remove_var("AETHER_TLS_GROUPS");
+        std::env::set_var("AETHER_TLS_KEY_SHARES", "P-256:X25519");
+        assert_eq!(Fingerprint::masque().groups, CHROME_GROUPS);
+    }
+
+    #[tokio::test]
+    async fn masque_quic_negotiates_the_hybrid_group() {
+        let _options = hold_options().await;
+        std::env::set_var("AETHER_MASQUE_PQ_ONLY", "1");
+        for group in ["X25519MLKEM768", "P256Kyber768Draft00"] {
+            assert_quic_negotiates_hybrid(group);
+        }
+    }
+
+    fn assert_quic_negotiates_hybrid(group: &str) {
+        let pair = crate::account::generate_masque_keypair().unwrap();
+        let cert = X509::from_pem(&pair.cert_pem).unwrap();
+        let key = PKey::private_key_from_pem(&pair.key_pem).unwrap();
+        let spki = cert.public_key().unwrap().public_key_to_der().unwrap();
+        let pin = digest::digest(&digest::SHA256, &spki);
+        let mut client_config = build_config(&TlsParams {
+            cert_pem: &pair.cert_pem,
+            key_pem: &pair.key_pem,
+            pin_endpoint: true,
+            expected_pins: &[pin.as_ref()],
+        })
+        .unwrap();
+        let mut server_tls = SslContextBuilder::new(SslMethod::tls()).unwrap();
+        server_tls.set_certificate(&cert).unwrap();
+        server_tls.set_private_key(&key).unwrap();
+        server_tls.set_curves_list(group).unwrap();
+        let mut server_config =
+            quiche::Config::with_boring_ssl_ctx_builder(quiche::PROTOCOL_VERSION, server_tls)
+                .unwrap();
+        server_config.set_application_protos(&[b"h3"]).unwrap();
+        let client_addr = "127.0.0.1:44300".parse().unwrap();
+        let server_addr = "127.0.0.1:44301".parse().unwrap();
+        let client_id = quiche::ConnectionId::from_ref(b"masque-client");
+        let server_id = quiche::ConnectionId::from_ref(b"masque-server");
+        let mut client = quiche::connect(
+            Some("localhost"),
+            &client_id,
+            client_addr,
+            server_addr,
+            &mut client_config,
+        )
+        .unwrap();
+        prepare_quic(&mut client).unwrap();
+        let mut server = quiche::accept(
+            &server_id,
+            None,
+            server_addr,
+            client_addr,
+            &mut server_config,
+        )
+        .unwrap();
+        let mut packet = [0; 1500];
+        let mut deliver = |sender: &mut quiche::Connection, receiver: &mut quiche::Connection| loop {
+            match sender.send(&mut packet) {
+                Ok((written, info)) => {
+                    let info = quiche::RecvInfo {
+                        from: info.from,
+                        to: info.to,
+                    };
+                    receiver.recv(&mut packet[..written], info).unwrap();
+                }
+                Err(quiche::Error::Done) => break,
+                Err(error) => panic!("sending a handshake packet: {error}"),
+            }
+        };
+        for _ in 0..8 {
+            deliver(&mut client, &mut server);
+            deliver(&mut server, &mut client);
+            if client.is_established() && server.is_established() {
+                break;
+            }
+        }
+        assert!(client.is_established() && server.is_established());
+        assert_eq!(negotiated_group(client.as_mut()), group);
+        assert!(negotiated_post_quantum(client.as_mut()));
     }
 
     /// Whether a handshake of `client`, offering HTTP/2, goes through with a server on this

@@ -173,7 +173,7 @@ fn build_tls(cfg: &H2TunnelConfig) -> Result<boring::ssl::ConnectConfiguration> 
         SslConnector::builder(SslMethod::tls()).map_err(|e| AetherError::Tls(e.to_string()))?;
 
     // The core's TLS fingerprint, with --tls-ciphers, --tls-groups and --disable-grease.
-    let fingerprint = tls::Fingerprint::configured();
+    let fingerprint = tls::Fingerprint::masque();
     fingerprint.apply(&mut builder, H2_ALPN)?;
     if crate::hello_shape::HelloShape::from_env().is_some() {
         builder.set_grease_enabled(false);
@@ -181,10 +181,11 @@ fn build_tls(cfg: &H2TunnelConfig) -> Result<boring::ssl::ConnectConfiguration> 
         if tls::TLS_CIPHERS.configured().is_none() {
             tls::set_tls12_ciphers(&mut builder, "ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305")?;
         }
-        if std::env::var("AETHER_TLS_GROUPS")
-            .unwrap_or_default()
-            .trim()
-            .is_empty()
+        if fingerprint.key_shares.is_some()
+            && std::env::var("AETHER_TLS_GROUPS")
+                .unwrap_or_default()
+                .trim()
+                .is_empty()
         {
             builder
                 .set_curves_list("X25519:P-256:P-384")
@@ -583,7 +584,7 @@ pub async fn run(
     cfg: H2TunnelConfig,
     internals: Internals,
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
-    ready_tx: Option<oneshot::Sender<()>>,
+    ready_tx: Option<oneshot::Sender<bool>>,
 ) -> Result<()> {
     let (outbound_rx, inbound_tx, mut ctrl_rx) = internals.into_parts();
     let quiet = cfg.quiet;
@@ -607,11 +608,13 @@ pub async fn run(
     }
 
     let tls = connect_tls(&cfg, frag_cfg).await?;
+    let post_quantum = tls::negotiated_post_quantum(tls.ssl());
     log_or_debug(
         quiet,
         format!(
-            "[h2] tls established; alpn={}",
-            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b""))
+            "[h2] tls established; alpn={}; key group={}",
+            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
+            tls::negotiated_group(tls.ssl())
         ),
     );
 
@@ -702,7 +705,7 @@ pub async fn run(
     } else if !ready_fired {
         ready_fired = true;
         if let Some(tx) = ready_tx.take() {
-            let _ = tx.send(());
+            let _ = tx.send(post_quantum);
         }
     }
 
@@ -821,7 +824,7 @@ pub async fn run(
                                 ready_fired = true;
                                 validate_deadline = None;
                                 if let Some(tx) = ready_tx.take() {
-                                    let _ = tx.send(());
+                                    let _ = tx.send(post_quantum);
                                 }
                                 log_or_debug(quiet, "[h2] tunnel validated (end-to-end data confirmed); exposing socks5".to_string());
                             } else {

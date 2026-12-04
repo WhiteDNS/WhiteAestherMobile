@@ -320,7 +320,7 @@ pub async fn run(
     cfg: TunnelConfig,
     mut internals: Internals,
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
-    ready_tx: Option<oneshot::Sender<()>>,
+    ready_tx: Option<oneshot::Sender<bool>>,
 ) -> Result<()> {
     let peer = cfg.peer;
     let quiet = cfg.quiet;
@@ -328,6 +328,7 @@ pub async fn run(
     let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
+    let mut post_quantum = false;
     let mut validate_deadline: Option<Instant> = None;
     let mut validate_successes: u32 = 0;
 
@@ -491,10 +492,12 @@ pub async fn run(
                 return Err(AetherError::Ech("the handshake went without ECH".into()));
             }
             established_ever = true;
+            post_quantum = tls::negotiated_post_quantum(conn.as_mut());
+            let key_group = tls::negotiated_group(conn.as_mut());
             log_or_debug(
                 quiet,
                 format!(
-                    "quic handshake established; alpn={}",
+                    "quic handshake established; alpn={}; key group={key_group}",
                     String::from_utf8_lossy(conn.application_proto())
                 ),
             );
@@ -514,7 +517,7 @@ pub async fn run(
             } else if !ready_fired {
                 ready_fired = true;
                 if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
+                    let _ = tx.send(post_quantum);
                 }
             }
         }
@@ -536,7 +539,7 @@ pub async fn run(
                 ready_fired = true;
                 validate_deadline = None;
                 if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
+                    let _ = tx.send(post_quantum);
                 }
                 log_or_debug(
                     quiet,

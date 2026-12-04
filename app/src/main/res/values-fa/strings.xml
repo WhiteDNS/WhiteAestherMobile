@@ -635,6 +635,8 @@
     <string name="home_state_preparing">در حال آماده‌سازی</string>
     <string name="home_state_connecting">در حال اتصال</string>
     <string name="home_state_connected">متصل</string>
+    <string name="home_post_quantum">محافظت‌شده با رمزنگاری پساکوانتومی</string>
+    <string name="home_post_quantum_inactive">TLS استاندارد · حفاظت پساکوانتومی غیرفعال</string>
     <string name="home_state_stopping">در حال قطع اتصال</string>
     <string name="home_details">جزئیات اتصال</string>
     <string name="home_details_summary">آدرس‌ها و مصرف</string>

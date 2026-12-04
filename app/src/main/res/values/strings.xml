@@ -641,6 +641,8 @@
     <string name="home_state_preparing">Preparing</string>
     <string name="home_state_connecting">Connecting</string>
     <string name="home_state_connected">Connected</string>
+    <string name="home_post_quantum">Protected by post-quantum encryption</string>
+    <string name="home_post_quantum_inactive">Standard TLS · Post-quantum inactive</string>
     <string name="home_state_stopping">Disconnecting</string>
     <string name="home_details">Connection details</string>
     <string name="home_details_summary">Addresses and usage</string>
