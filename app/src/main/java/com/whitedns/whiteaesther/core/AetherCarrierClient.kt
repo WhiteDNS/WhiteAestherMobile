@@ -104,14 +104,14 @@ class AetherCarrierClient(
         // readiness -- the listener is what says a route opened. Both outcomes
         // end the wait: the route opened, or the engine stopped and there will
         // never be one.
-        val up = CompletableDeferred<Unit>()
+        val up = CompletableDeferred<Boolean?>()
         var outcome: NativeResult? = null
         val job = scope.launch(Dispatchers.IO) {
             outcome = NativeAetherBridge.run(
                 activeConfig,
                 prepared.peer,
                 NO_INTERFACE,
-                NativeEngineListener { up.complete(Unit) },
+                { postQuantum -> up.complete(postQuantum) },
             )
         }
         engine = job
@@ -133,7 +133,7 @@ class AetherCarrierClient(
             )
         }
 
-        mutableState.value = CarrierSnapshot(stage = CarrierStage.CONNECTED, port = port)
+        mutableState.value = CarrierSnapshot(stage = CarrierStage.CONNECTED, port = port, postQuantum = up.await())
 
         // The wait above ends at the first route; the engine goes on running
         // after it, and can stop at any point in the session that follows --

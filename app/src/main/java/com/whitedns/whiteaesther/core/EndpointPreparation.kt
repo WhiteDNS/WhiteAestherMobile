@@ -95,6 +95,42 @@ class AutomaticEndpointPreparation(
 
 /** Used by both the direct VPN engine and Aether's lane in the carrier race. */
 suspend fun prepareEndpointEngine(context: Context, config: String, budgetMillis: Long): Result<EndpointPreparation> {
+    val started = System.nanoTime() / 1_000_000
+    val compatible = prepareCompatibleEndpoint(context, config, budgetMillis)
+    val ready = compatible.getOrNull() ?: return compatible
+    val remaining = budgetMillis - (System.nanoTime() / 1_000_000 - started)
+    return Result.success(preferPostQuantumEndpoint(config, ready, remaining) { probe ->
+        withContext(Dispatchers.IO) { NativeAetherBridge.prepare(probe) }.onSuccess {
+            EngineLog.record(LogLevel.INFO, "pq", "MASQUE gateway validated with a post-quantum group")
+        }.onFailure { error ->
+            EngineLog.record(LogLevel.WARN, "pq", "MASQUE post-quantum check failed: ${error.message}")
+        }
+    })
+}
+
+internal suspend fun preferPostQuantumEndpoint(
+    requestedConfig: String,
+    compatible: EndpointPreparation,
+    remainingMillis: Long,
+    prepare: suspend (String) -> Result<PreparedEngine>,
+): EndpointPreparation {
+    val budget = (remainingMillis - 2_000).coerceAtMost(8_000)
+    if (budget < 1_000) return compatible
+    val selected = JSONObject(compatible.config)
+    if (selected.optString("transport", "h2") !in listOf("h2", "h3") ||
+        selected.optString("tlsGroups").isNotBlank() || selected.optString("tlsKeyShares").isNotBlank()
+    ) return compatible
+
+    val requested = JSONObject(requestedConfig)
+    val maySearch = requested.optString("peer").isBlank() || requested.optBoolean("peerFallback", true)
+    val probe = JSONObject(compatible.config).put("masquePqOnly", true)
+        .put("peer", compatible.engine.peer).put("peerFallback", maySearch)
+        .put("scanBudgetMillis", budget)
+    val hybrid = prepare(probe.toString()).getOrNull() ?: return compatible
+    return EndpointPreparation(selected.put("masquePqOnly", true).toString(), hybrid)
+}
+
+private suspend fun prepareCompatibleEndpoint(context: Context, config: String, budgetMillis: Long): Result<EndpointPreparation> {
     if (!JSONObject(config).optBoolean("advancedDiscovery")) {
         return withContext(Dispatchers.IO) { NativeAetherBridge.prepare(config) }.map { EndpointPreparation(config, it) }
     }

@@ -323,8 +323,8 @@
     <string name="notify_title_tun">وی‌پی‌ان دستگاه WhiteAesther</string>
     <string name="notify_whole_device_protected">ترافیک کل دستگاه محافظت می‌شود</string>
     <string name="notify_traffic">⁦↓ %1$s · ↑ %2$s⁩</string>
-    <string name="notify_socks_shared">‏SOCKS5 روی شبکهٔ محلی به اشتراک گذاشته شد، پورت %1$d</string>
-    <string name="notify_socks_local">‏SOCKS5 روی 127.0.0.1:%1$d گوش می‌دهد</string>
+    <string name="notify_socks_shared">‏SOCKS5 و HTTP روی شبکهٔ محلی به اشتراک گذاشته شد، پورت %1$d</string>
+    <string name="notify_socks_local">‏SOCKS5 و HTTP روی 127.0.0.1:%1$d گوش می‌دهد</string>
     <string name="status_preparing_connection">در حال آماده‌سازی اتصال</string>
     <string name="status_restoring">در حال بازگرداندن WhiteAesther</string>
     <string name="status_reconnecting_tun">اتصال دوبارهٔ وی‌پی‌ان کل دستگاه</string>
@@ -422,8 +422,8 @@
     <string name="endpoint_example">مثل 162.159.197.3:443</string>
     <string name="fallback_substituted">‏%1$s کار نکرد، پس جایگزینی از %2$s استفاده کرد. اگر ترجیح می‌دهید به‌جای جایگزین شدن شکست بخورد، «جایگزینی خودکار» را خاموش کنید.</string>
     <string name="everything_else_real_address">بقیهٔ موارد، وصل باشید یا نباشید، از آدرس واقعی شما استفاده می‌کنند.</string>
-    <string name="proxy_needs_pointing">فقط برنامه‌هایی از تونل عبور می‌کنند که این آدرس SOCKS5 را در تنظیمات پروکسی آن‌ها وارد کنید.</string>
-    <string name="point_devices_at">دستگاه‌های دیگر را به %1$s:%2$d به‌عنوان پروکسی SOCKS5 وصل کنید.</string>
+    <string name="proxy_needs_pointing">فقط برنامه‌هایی از تونل عبور می‌کنند که این آدرس را به‌عنوان پروکسی SOCKS5 یا HTTP در تنظیمات آن‌ها وارد کنید.</string>
+    <string name="point_devices_at">دستگاه‌های دیگر را به %1$s:%2$d به‌عنوان پروکسی SOCKS5 یا HTTP وصل کنید.</string>
     <string name="status_validating_engine">در حال بررسی هستهٔ بومی</string>
     <string name="status_connecting_to">در حال اتصال به %1$s</string>
     <string name="status_connecting_for_chain">در حال اتصال به %1$s برای زنجیرهٔ خروج</string>
@@ -635,6 +635,8 @@
     <string name="home_state_preparing">در حال آماده‌سازی</string>
     <string name="home_state_connecting">در حال اتصال</string>
     <string name="home_state_connected">متصل</string>
+    <string name="home_post_quantum">محافظت‌شده با رمزنگاری پساکوانتومی</string>
+    <string name="home_post_quantum_inactive">TLS استاندارد · حفاظت پساکوانتومی غیرفعال</string>
     <string name="home_state_stopping">در حال قطع اتصال</string>
     <string name="home_details">جزئیات اتصال</string>
     <string name="home_details_summary">آدرس‌ها و مصرف</string>

@@ -7,7 +7,7 @@ fun interface NativeSocketProtector {
 }
 
 fun interface NativeEngineListener {
-    fun onNativeReady()
+    fun onNativeReady(postQuantum: Boolean)
 }
 
 data class PreparedEngine(
@@ -186,9 +186,12 @@ object NativeAetherBridge {
         configJson: String,
         preparedPeer: String,
         tunFd: Int,
-        listener: NativeEngineListener,
+        listener: (Boolean?) -> Unit,
     ): NativeResult = call {
-        nativeRun(configJson, preparedPeer, tunFd, listener)
+        val transport = runCatching { JSONObject(configJson).optString("transport", "h2") }.getOrNull()
+        nativeRun(configJson, preparedPeer, tunFd, NativeEngineListener { postQuantum ->
+            listener(postQuantum.takeIf { transport == "h2" || transport == "h3" })
+        })
     }.toResult()
 
     fun stop(): Boolean = isLoaded && nativeStop()

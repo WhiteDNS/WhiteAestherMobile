@@ -94,4 +94,35 @@ class AutomaticEndpointPreparationTest {
         assertEquals("compact", result.getString("helloShape"))
         assertEquals("compact", result.getString("fragmentMode"))
     }
+
+    @Test fun postQuantumPreflightUsesTheHybridPeerAndCarriesThatPolicyIntoTheConnection() = runTest {
+        val compatible = EndpointPreparation(base, PreparedEngine("172.16.0.2", "", hit.peer))
+        val hybrid = PreparedEngine("172.16.0.2", "", "162.159.197.3:443")
+        val chosen = preferPostQuantumEndpoint(base, compatible, 20_000) { config ->
+            val probe = JSONObject(config)
+            assertTrue(probe.getBoolean("masquePqOnly"))
+            assertEquals(hit.peer, probe.getString("peer"))
+            assertTrue(probe.getBoolean("peerFallback"))
+            assertEquals(8_000L, probe.getLong("scanBudgetMillis"))
+            Result.success(hybrid)
+        }
+        assertEquals(hybrid, chosen.engine)
+        assertTrue(JSONObject(chosen.config).getBoolean("masquePqOnly"))
+    }
+
+    @Test fun postQuantumPreflightPreservesExplicitSettingsAndTheVerifiedFallback() = runTest {
+        val pinned = JSONObject(base).put("peer", hit.peer).put("peerFallback", false).toString()
+        val compatible = EndpointPreparation(pinned, PreparedEngine("172.16.0.2", "", hit.peer))
+        val chosen = preferPostQuantumEndpoint(pinned, compatible, 5_000) { config ->
+            val probe = JSONObject(config)
+            assertFalse(probe.getBoolean("peerFallback"))
+            assertEquals(3_000L, probe.getLong("scanBudgetMillis"))
+            Result.failure(IllegalStateException("no hybrid endpoint"))
+        }
+        assertSame(compatible, chosen)
+
+        val manual = compatible.copy(config = JSONObject(pinned).put("tlsGroups", "X25519").toString())
+        assertSame(manual, preferPostQuantumEndpoint(pinned, manual, 20_000) { error("manual TLS policy") })
+        assertSame(compatible, preferPostQuantumEndpoint(pinned, compatible, 2_000) { error("no budget") })
+    }
 }

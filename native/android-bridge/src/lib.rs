@@ -185,6 +185,8 @@ struct BridgeConfig {
     #[serde(default)]
     tls_key_shares: String,
     #[serde(default)]
+    masque_pq_only: bool,
+    #[serde(default)]
     tls_sigalgs: String,
     #[serde(default)]
     tls_cert_compression: String,
@@ -578,6 +580,10 @@ impl BridgeConfig {
         set_or_clear("AETHER_UPSTREAM", &self.upstream_proxy);
         set_or_clear("AETHER_DNS", &self.dns_servers);
         set_or_clear("AETHER_TLS_GROUPS", &self.tls_groups);
+        set_or_clear(
+            "AETHER_MASQUE_PQ_ONLY",
+            if self.masque_pq_only { "1" } else { "" },
+        );
         set_or_clear("AETHER_TLS_CIPHERS", &self.tls_ciphers);
         set_or_clear(
             "AETHER_DISABLE_GREASE",
@@ -982,14 +988,28 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
             // it waiting, and the work went on behind whatever came next.
             let prepared = core_thread("whiteaesther-prepare", || {
                 runtime()?.block_on(Box::pin(async {
+                    let preparation = async {
+                        if config.masque_pq_only {
+                            let limit = config.scan_budget_millis.unwrap_or(6_000).clamp(1, 10_000);
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(limit),
+                                aether::prepare_embedded(&embedded),
+                            )
+                            .await
+                            .map_err(|_| "post-quantum endpoint search timed out".to_string())?
+                            .map_err(|error| error.to_string())
+                        } else {
+                            aether::prepare_embedded(&embedded)
+                                .await
+                                .map_err(|error| error.to_string())
+                        }
+                    };
                     tokio::select! {
                         biased;
                         _ = until_cancelled(&PREPARE_CANCELLED) => {
                             Err("route preparation was cancelled".to_string())
                         }
-                        result = Box::pin(aether::prepare_embedded(&embedded)) => {
-                            result.map_err(|error| error.to_string())
-                        }
+                        result = Box::pin(preparation) => result,
                     }
                 }))
             })?;
@@ -1309,8 +1329,9 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
                         _ = &mut stop_rx => Ok(()),
                         result = &mut engine => result.map_err(|error| error.to_string()),
                         ready = &mut ready_rx => {
-                            if ready.is_ok() {
-                                call_engine_ready(&vm, &listener)
+                            if let Ok(post_quantum) = ready {
+                                let post_quantum = post_quantum && matches!(config.transport.as_str(), "h2" | "h3");
+                                call_engine_ready(&vm, &listener, post_quantum)
                                     .map_err(|error| error.to_string())?;
                             }
                             tokio::select! {
@@ -1390,9 +1411,18 @@ fn call_socket_protector(vm: &JavaVM, listener: &GlobalRef, fd: i32) -> jni::err
     .z()
 }
 
-fn call_engine_ready(vm: &JavaVM, listener: &GlobalRef) -> jni::errors::Result<()> {
+fn call_engine_ready(
+    vm: &JavaVM,
+    listener: &GlobalRef,
+    post_quantum: bool,
+) -> jni::errors::Result<()> {
     let mut env = vm.attach_current_thread()?;
-    env.call_method(listener.as_obj(), "onNativeReady", "()V", &[])?;
+    env.call_method(
+        listener.as_obj(),
+        "onNativeReady",
+        "(Z)V",
+        &[JValue::Bool(post_quantum.into())],
+    )?;
     Ok(())
 }
 

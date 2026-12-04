@@ -389,6 +389,9 @@ fun HomeScreen(
                     modifier = Modifier.testTag("home-connected-for"),
                 )
             }
+            if (status.stage == EngineStage.CONNECTED && status.postQuantum != null) {
+                PostQuantumIndicator(status.postQuantum)
+            }
             if (status.path.size > 1) {
                 CarrierPathRow(status.path)
             } else if (status.attempts.isNotEmpty() && status.stage != EngineStage.CONNECTED) {
@@ -709,6 +712,29 @@ fun HomeScreen(
     }
 }
 
+@Composable
+private fun PostQuantumIndicator(active: Boolean) {
+    val colors = AetherTheme.colors
+    val tone = if (!active) colors.text2 else if (colors.isDark) Color(0xFFF4CC7A) else Color(0xFF795000)
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        Modifier.padding(top = 4.dp).testTag("home-post-quantum")
+            .background(tone.copy(alpha = 0.08f), shape)
+            .border(1.dp, tone.copy(alpha = 0.24f), shape)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(if (active) AetherIcons.ShieldCheck else AetherIcons.Shield, null, Modifier.size(15.dp), tint = tone)
+        Text(
+            stringResource(if (active) R.string.home_post_quantum else R.string.home_post_quantum_inactive),
+            style = AetherTheme.type.Small.copy(fontWeight = FontWeight.Medium),
+            color = tone,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
+    }
+}
+
 private enum class AttentionTarget { ROUTES, ENDPOINT, TRAFFIC, LOGS }
 
 private data class Attention(
@@ -816,7 +842,7 @@ internal fun ProxyModeNotice(address: String, onCopy: () -> Unit, modifier: Modi
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Column(Modifier.weight(1f).padding(vertical = 5.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Text("SOCKS5", style = AetherTheme.type.Label, color = colors.text2)
+                        Text("SOCKS5 · HTTP", style = AetherTheme.type.Label, color = colors.text2)
                         androidx.compose.foundation.text.selection.SelectionContainer {
                             Text(address, modifier = Modifier.testTag("proxy-listener-address"),
                                 style = AetherTheme.type.Data.copy(textDirection = androidx.compose.ui.text.style.TextDirection.Ltr),

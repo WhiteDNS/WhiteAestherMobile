@@ -109,7 +109,7 @@ pub(super) async fn run(
     primary: &account::Identity,
     peer: SocketAddr,
     endpoint: EmbeddedEndpoint,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     let mut outer = outer(primary, peer).await?;
     let _control = hold_tunnel_control(&outer._ctrl);
@@ -172,7 +172,7 @@ pub(super) async fn run(
     };
     tasks.push(endpoint_task.abort_handle());
     if let Some(ready) = ready {
-        let _ = ready.send(());
+        let _ = ready.send(false);
     }
     log::info!("[+] WARP WireGuard over MASQUE validated and ready");
     tokio::select! {

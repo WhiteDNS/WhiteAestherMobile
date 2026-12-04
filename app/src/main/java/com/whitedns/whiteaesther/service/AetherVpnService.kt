@@ -21,7 +21,6 @@ import com.whitedns.whiteaesther.MainActivity
 import com.whitedns.whiteaesther.core.ChainConfig
 import com.whitedns.whiteaesther.core.ChainController
 import com.whitedns.whiteaesther.core.NativeAetherBridge
-import com.whitedns.whiteaesther.core.NativeEngineListener
 import com.whitedns.whiteaesther.core.NativeSocketProtector
 import com.whitedns.whiteaesther.core.AetherCarrierClient
 import com.whitedns.whiteaesther.core.CarrierClient
@@ -892,8 +891,9 @@ class AetherVpnService : VpnService() {
 
         // With the chain on, the engine coming up is the halfway point rather
         // than the destination, so the two paths report different things.
-        val tunnelUp = CompletableDeferred<Unit>()
-        val listener = NativeEngineListener {
+        val tunnelUp = CompletableDeferred<Boolean?>()
+        val listener: (Boolean?) -> Unit = listener@{ postQuantum ->
+            if (sessionGeneration != generation) return@listener
             // First, and straight from the engine's thread: the leash reads this
             // to know the engine got there, whatever happens after it.
             autoEngineUp = true
@@ -905,9 +905,9 @@ class AetherVpnService : VpnService() {
             )
             rememberWorkingTransport(engineConfig)
             if (viaMihomo) {
-                tunnelUp.complete(Unit)
+                tunnelUp.complete(postQuantum)
             } else {
-                reportConnected(mode, peer, connectedMessage(mode, engineConfig))
+                reportConnected(mode, peer, connectedMessage(mode, engineConfig), postQuantum = postQuantum)
             }
         }
 
@@ -1404,6 +1404,7 @@ class AetherVpnService : VpnService() {
                 null,
                 sayNow(R.string.status_carrier_carries, pathLabel()),
                 carrierSocksPort = port,
+                postQuantum = startedHops.firstNotNullOfOrNull { (_, client) -> client.state.value.postQuantum },
             )
 
             // Watched rather than assumed. The carrier is in another process and can
@@ -1870,6 +1871,7 @@ class AetherVpnService : VpnService() {
                 null,
                 sayNow(R.string.status_carrier_carries, sayNow(carrier.label)),
                 carrierSocksPort = winner.port,
+                postQuantum = winner.client.state.value.postQuantum,
             )
             awaitCancellation()
         } finally {
@@ -2280,8 +2282,8 @@ class AetherVpnService : VpnService() {
         chainSettings: ChainSettings,
         peer: String?,
         tun: ParcelFileDescriptor?,
-        listener: NativeEngineListener,
-        tunnelUp: CompletableDeferred<Unit>,
+        listener: (Boolean?) -> Unit,
+        tunnelUp: CompletableDeferred<Boolean?>,
         mode: EngineMode,
         sessionGeneration: Long,
         inbound: ChainConfig.ProxyInbound? = null,
@@ -2424,6 +2426,7 @@ class AetherVpnService : VpnService() {
             // This process is outside the interface here, so the exit address
             // is asked through the engine's listener, or it reports the real one.
             carrierSocksPort = if (rulesOnly) socksPort else null,
+            postQuantum = if (engine?.isActive == true) tunnelUp.await() else null,
         )
 
         // The chain lives exactly as long as the route underneath it. When that
@@ -2479,6 +2482,7 @@ class AetherVpnService : VpnService() {
         peer: String?,
         message: String,
         carrierSocksPort: Int? = null,
+        postQuantum: Boolean? = null,
     ) {
         // Automatic names what it chose. The user never picked it, so
         // "connected" alone would leave them no way to know which route is
@@ -2507,6 +2511,7 @@ class AetherVpnService : VpnService() {
                 connectedAtMillis = System.currentTimeMillis(),
                 carrierSocksPort = carrierSocksPort,
                 path = pathStatus(),
+                postQuantum = postQuantum,
             ),
         )
         updateNotification(mode, said)

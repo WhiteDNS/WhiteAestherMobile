@@ -1304,7 +1304,7 @@ pub async fn test_embedded_peer(config: &EmbeddedConfig) -> Result<EmbeddedScanR
 pub async fn run_embedded(
     config: EmbeddedConfig,
     endpoint: EmbeddedEndpoint,
-    mut ready: Option<tokio::sync::oneshot::Sender<()>>,
+    mut ready: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     tls::check_tls_options()?;
     quic::masque_sni()?;
@@ -1483,7 +1483,7 @@ async fn run_masque_in_masque_embedded(
     ech: Option<Vec<u8>>,
     listen: SocketAddr,
     endpoint: &mut Option<EmbeddedEndpoint>,
-    ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     let h2 = masque_h2::enabled();
     let outer_mtu = masque_tunnel_mtu();
@@ -1594,7 +1594,7 @@ async fn run_warp_in_warp_embedded(
     peer: SocketAddr,
     listen: SocketAddr,
     endpoint: EmbeddedEndpoint,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     log::info!("[*] establishing outer WARP tunnel to {peer}...");
     let (outer_stack, mut outer_exit) =
@@ -1613,7 +1613,7 @@ async fn run_warp_in_warp_embedded(
     // Both hops are up and have each carried a packet, so this is the first
     // point at which the tunnel is genuinely usable.
     if let Some(ready) = ready {
-        let _ = ready.send(());
+        let _ = ready.send(false);
     }
 
     let mut endpoint_task = match endpoint {
@@ -1756,7 +1756,7 @@ async fn run_wireguard_tunnel_embedded(
     aethernoize: aethernoize::AetherNoizeConfig,
     listen: SocketAddr,
     endpoint: EmbeddedEndpoint,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     let private_key = identity.private_key_bytes()?;
     let peer_public = identity.peer_public_key_bytes()?;
@@ -1783,7 +1783,7 @@ async fn run_wireguard_tunnel_embedded(
     // Only now, because unlike MASQUE this is the first point at which the far
     // end has actually carried a packet.
     if let Some(ready) = ready {
-        let _ = ready.send(());
+        let _ = ready.send(false);
     }
 
     let (outbound_tx, outbound_rx) = tokio::sync::mpsc::channel(sysprofile::channel_capacity());
@@ -2129,7 +2129,7 @@ async fn run_masque_tunnel_embedded(
     shape: MasqueShape,
     listen: SocketAddr,
     endpoint: &mut Option<EmbeddedEndpoint>,
-    ready: &mut Option<tokio::sync::oneshot::Sender<()>>,
+    ready: &mut Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
     let (chans, internals) = quic::channels();
     let cfg = quic::TunnelConfig {
@@ -2163,7 +2163,7 @@ async fn run_masque_tunnel_embedded(
     // changes network can move it rather than rebuild it.
     let _control = hold_tunnel_control(&ctrl_tx);
     let (addr_tx, mut addr_rx) = tokio::sync::mpsc::channel::<quic::AssignedAddr>(8);
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
     let mut tunnel_task = if shape.h2 {
         let h2cfg = masque_h2::H2TunnelConfig {
@@ -2215,8 +2215,8 @@ async fn run_masque_tunnel_embedded(
     };
 
     let label = shape.label;
-    match tokio::time::timeout(shape.startup, ready_rx).await {
-        Ok(Ok(())) => {}
+    let post_quantum = match tokio::time::timeout(shape.startup, ready_rx).await {
+        Ok(Ok(post_quantum)) => post_quantum,
         Ok(Err(_)) => {
             return embedded_tunnel_result(
                 tunnel_task.await,
@@ -2230,14 +2230,14 @@ async fn run_masque_tunnel_embedded(
                 "[{label}] embedded tunnel startup timed out"
             )));
         }
-    }
+    };
     // Taken only now. Everything above can fail and be retried against another
     // edge; from here the endpoint belongs to this hop.
     let endpoint = endpoint
         .take()
         .ok_or_else(|| AetherError::Other(format!("[{label}] has no endpoint to carry")))?;
     if let Some(ready) = ready.take() {
-        let _ = ready.send(());
+        let _ = ready.send(post_quantum);
     }
 
     let mut endpoint_task = match endpoint {
@@ -3485,20 +3485,20 @@ fn record_on_ready(
     path: String,
     peer: SocketAddr,
     proof: lastconn::Proof,
-    onward: &mut Option<tokio::sync::oneshot::Sender<()>>,
-) -> Option<tokio::sync::oneshot::Sender<()>> {
+    onward: &mut Option<tokio::sync::oneshot::Sender<bool>>,
+) -> Option<tokio::sync::oneshot::Sender<bool>> {
     let forward = onward.take();
     let (tx, rx) = tokio::sync::oneshot::channel();
     tokio::spawn(async move {
         // Dropped without firing means the tunnel never carried anything, and
         // there is nothing to remember.
-        if rx.await.is_err() {
+        let Ok(post_quantum) = rx.await else {
             return;
-        }
+        };
         lastconn::save(&path, &peer.to_string(), &proof);
         log::debug!("[+] remembered {peer} as an endpoint that carried traffic");
         if let Some(tx) = forward {
-            let _ = tx.send(());
+            let _ = tx.send(post_quantum);
         }
     });
     Some(tx)
@@ -4028,7 +4028,7 @@ async fn establish_masque(
     });
     guard.push(bridge_task.abort_handle());
 
-    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
 
     let tunnel_task = if h2 {
         let h2cfg = masque_h2::H2TunnelConfig {
@@ -4080,7 +4080,7 @@ async fn establish_masque(
 
     let startup_timeout = startup;
     match tokio::time::timeout(startup_timeout, ready_rx).await {
-        Ok(Ok(())) => {}
+        Ok(Ok(_)) => {}
         Ok(Err(_)) => {
             let joined = tunnel_task.await;
             let msg = match joined {
