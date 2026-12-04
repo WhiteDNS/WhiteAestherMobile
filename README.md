@@ -202,13 +202,12 @@ still outstanding — worth reading before changing the connection UI.
 
 ## Releasing
 
-CI verifies every pull request. Push a version tag to start one signed release run:
+CI verifies every pull request. To release, open a ready-for-review PR into
+`main` from a repository branch named `release/v1.2.3`. Opening the PR or pushing
+to its branch starts one run. The run tests and signs the build, merges the
+checked PR, creates `v1.2.3`, and publishes the verified APKs and bundle.
 
-```bash
-git tag v1.2.3 && git push origin v1.2.3
-```
-
-That builds, tests, signs, verifies every APK, and publishes the release.
+An existing version tag can still be built using the workflow's manual release operation.
 
 ## Privacy
 

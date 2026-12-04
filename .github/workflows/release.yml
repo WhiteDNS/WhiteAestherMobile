@@ -1,5 +1,11 @@
 name: Android CI and Release
-run-name: ${{ format('{0} · {1}', github.event_name == 'workflow_dispatch' && inputs.operation || (github.ref_type == 'tag' && 'release' || 'verify'), inputs.tag || github.head_ref || github.ref_name) }}
+run-name: >-
+  ${{ format('{0} · {1}', github.event_name == 'workflow_dispatch' && inputs.operation ||
+      ((github.ref_type == 'tag' || (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        github.event.pull_request.base.ref == github.event.repository.default_branch &&
+        !github.event.pull_request.draft && startsWith(github.head_ref, 'release/v'))) && 'release' || 'verify'),
+      inputs.tag || github.head_ref || github.ref_name) }}
 
 on:
   pull_request:
@@ -36,6 +42,7 @@ concurrency:
         format('android-check-{0}-{1}', github.event_name, github.ref) }}
   cancel-in-progress: >-
     ${{ github.ref_type != 'tag' &&
+        !startsWith(github.head_ref, 'release/v') &&
         (github.event_name != 'workflow_dispatch' || inputs.operation == 'verify') }}
 
 env:
@@ -52,6 +59,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       version_code: ${{ steps.plan.outputs.version_code }}
       checkout_ref: ${{ steps.plan.outputs.checkout_ref }}
+      release_pr: ${{ steps.plan.outputs.release_pr }}
     steps:
       - id: plan
         shell: bash
@@ -59,6 +67,12 @@ jobs:
           EVENT: ${{ github.event_name }}
           REF_TYPE: ${{ github.ref_type }}
           REF_NAME: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          PR_BASE: ${{ github.base_ref }}
+          PR_HEAD: ${{ github.head_ref }}
+          PR_HEAD_REPOSITORY: ${{ github.event.pull_request.head.repo.full_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_DRAFT: ${{ github.event.pull_request.draft }}
           REQUESTED_OPERATION: ${{ inputs.operation }}
           REQUESTED_TAG: ${{ inputs.tag }}
           DRAFT: ${{ inputs.draft }}
@@ -67,12 +81,18 @@ jobs:
           set -euo pipefail
           mode=verify
           tag=
+          release_pr=
           if [[ "$EVENT" == workflow_dispatch ]]; then
             mode="$REQUESTED_OPERATION"
             tag="$REQUESTED_TAG"
           elif [[ "$EVENT" == push && "$REF_TYPE" == tag ]]; then
             mode=release
             tag="$REF_NAME"
+          elif [[ "$EVENT" == pull_request && "$PR_HEAD_REPOSITORY" == "$GITHUB_REPOSITORY" &&
+                  "$PR_BASE" == "$DEFAULT_BRANCH" && "$PR_DRAFT" == false && "$PR_HEAD" == release/v* ]]; then
+            mode=release
+            tag="${PR_HEAD#release/}"
+            release_pr="$PR_NUMBER"
           fi
           echo "mode=$mode" >> "$GITHUB_OUTPUT"
 
@@ -102,13 +122,13 @@ jobs:
           fi
 
           checkout_ref="refs/tags/$tag"
-          if [[ "$DRAFT" == true || "$EVENT" == push ]]; then
+          if [[ "$DRAFT" == true || "$EVENT" == push || -n "$release_pr" ]]; then
             checkout_ref="$GITHUB_SHA"
           fi
 
           # Keep the run-number sequence of release.yml for Android versionCode.
-          printf 'tag=%s\nversion=%s\nversion_code=%s\ncheckout_ref=%s\n' \
-            "$tag" "$version" "$((100000 + GITHUB_RUN_NUMBER))" "$checkout_ref" >> "$GITHUB_OUTPUT"
+          printf 'tag=%s\nversion=%s\nversion_code=%s\ncheckout_ref=%s\nrelease_pr=%s\n' \
+            "$tag" "$version" "$((100000 + GITHUB_RUN_NUMBER))" "$checkout_ref" "$release_pr" >> "$GITHUB_OUTPUT"
 
           # Publishing an already built draft can create the tag. Reuse its complete assets.
           build=true
@@ -128,16 +148,23 @@ jobs:
           echo "build=$build" >> "$GITHUB_OUTPUT"
 
   android:
-    name: ${{ needs.plan.outputs.mode == 'release' && 'Test and build signed APKs and bundle' || 'Test and build preview APK' }}
+    name: ${{ needs.plan.outputs.mode == 'release' && 'Test and build signed APKs and bundle' || 'Build preview APK and run Android tests' }}
     needs: plan
     if: needs.plan.outputs.build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    outputs:
+      source_tree: ${{ steps.source.outputs.tree }}
     steps:
       - uses: actions/checkout@v7
         with:
           ref: ${{ needs.plan.outputs.checkout_ref }}
           persist-credentials: false
+
+      - name: Record the tested source tree
+        id: source
+        if: needs.plan.outputs.release_pr != ''
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
 
       - uses: ./.github/actions/android-toolchain
         with:
@@ -439,10 +466,26 @@ jobs:
           node design/build.mjs
           git diff --exit-code -- design/index.html
 
+  verify:
+    # This name is required by main branch protection.
+    name: Test and build preview APK
+    needs: [android, design]
+    if: ${{ !cancelled() && github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require both sets of checks
+        env:
+          ANDROID: ${{ needs.android.result }}
+          DESIGN: ${{ needs.design.result }}
+        run: test "$ANDROID" = success && test "$DESIGN" = success
+
   publish:
     name: Publish signed Android release
-    needs: [plan, android, design]
-    if: needs.plan.outputs.mode == 'release' && needs.plan.outputs.build == 'true'
+    needs: [plan, android, design, verify]
+    if: >-
+      ${{ !cancelled() && needs.plan.outputs.mode == 'release' && needs.plan.outputs.build == 'true' &&
+          needs.android.result == 'success' && needs.design.result == 'success' &&
+          (needs.plan.outputs.release_pr == '' || needs.verify.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -461,9 +504,44 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
           QUIET: ${{ inputs.quiet }}
           DRAFT: ${{ inputs.draft }}
+          RELEASE_PR: ${{ needs.plan.outputs.release_pr }}
+          SOURCE_TREE: ${{ needs.android.outputs.source_tree }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_BASE: ${{ github.base_ref }}
         run: |
           set -euo pipefail
           (cd release-assets && sha256sum --check SHA256SUMS)
+          if [[ -n "$RELEASE_PR" ]]; then
+            repo="repos/$GITHUB_REPOSITORY"
+            pr="$(gh api "$repo/pulls/$RELEASE_PR")"
+            jq -e --arg head "$PR_HEAD_SHA" --arg repo "$GITHUB_REPOSITORY" --arg base "$PR_BASE" \
+              '.head.sha == $head and .head.repo.full_name == $repo and .base.ref == $base' <<< "$pr" >/dev/null
+            [[ "$SOURCE_TREE" =~ ^[0-9a-f]{40}$ ]]
+            ref="refs/tags/$TAG"
+            existing="$(gh api "$repo/git/matching-refs/tags/$TAG" | jq -r --arg ref "$ref" '.[] | select(.ref == $ref) | .object.sha')"
+            if jq -e '.merged' <<< "$pr" >/dev/null; then
+              merged="$(jq -r '.merge_commit_sha' <<< "$pr")"
+            else
+              if [[ -n "$existing" || "$(gh api "$repo/branches/$PR_BASE" --jq .commit.sha)" != "$PR_BASE_SHA" ]]; then
+                echo "::error::The tag already exists or the base branch moved. Update the release PR before publishing."
+                exit 1
+              fi
+              merged="$(gh api --method PUT "$repo/pulls/$RELEASE_PR/merge" \
+                -f "sha=$PR_HEAD_SHA" -f 'merge_method=merge' --jq 'select(.merged) | .sha')"
+            fi
+            if [[ -z "$merged" || "$(gh api "$repo/git/commits/$merged" --jq .tree.sha)" != "$SOURCE_TREE" ]]; then
+              echo "::error::The merged commit does not match the exact source tree tested by this run."
+              exit 1
+            fi
+            if [[ -z "$existing" ]]; then
+              gh api --method POST "$repo/git/refs" -f "ref=$ref" -f "sha=$merged" --silent
+            elif [[ "$existing" != "$merged" ]]; then
+              echo "::error::The existing tag points to a different commit."
+              exit 1
+            fi
+          fi
+
           quiet=()
           if [[ "$QUIET" == true || "$TAG" == preview-* || "$VERSION" == *-* ]]; then
             quiet=(--prerelease --latest=false)
