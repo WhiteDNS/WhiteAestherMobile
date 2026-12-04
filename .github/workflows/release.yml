@@ -189,16 +189,6 @@ jobs:
         shell: pwsh
         run: ./native/xray/build.ps1
 
-      - name: Verify Worker engine modes and browser bridge
-        shell: pwsh
-        env:
-          GOTOOLCHAIN: auto
-        run: |
-          go -C native/xray build -mod=readonly -trimpath -ldflags '-s -w -checklinkname=0' -o ../../build/worker-engine-test github.com/xtls/xray-core/main
-          if ($LASTEXITCODE -ne 0) { throw 'Worker host build failed' }
-          python3 tools/test_worker_engine.py build/worker-engine-test app/build/worker-config-test
-          if ($LASTEXITCODE -ne 0) { throw 'Worker engine checks failed' }
-
       - name: Require an unexpired MASQUE certificate pin
         if: needs.plan.outputs.mode == 'release'
         run: |
@@ -219,6 +209,17 @@ jobs:
       - name: Test and lint Android
         if: needs.plan.outputs.mode == 'release'
         run: ./gradlew testStableDebugUnitTest lintStableRelease
+
+      - name: Verify Worker engine modes and browser bridge
+        # WorkerConfigTest generates the configs during the Gradle unit tests above.
+        shell: pwsh
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          go -C native/xray build -mod=readonly -trimpath -ldflags '-s -w -checklinkname=0' -o ../../build/worker-engine-test github.com/xtls/xray-core/main
+          if ($LASTEXITCODE -ne 0) { throw 'Worker host build failed' }
+          python3 tools/test_worker_engine.py build/worker-engine-test app/build/worker-config-test
+          if ($LASTEXITCODE -ne 0) { throw 'Worker engine checks failed' }
 
       - name: Restore the signing key
         if: needs.plan.outputs.mode == 'release'
