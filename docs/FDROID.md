@@ -2,7 +2,7 @@
 
 Two separate things, and only one of them is available today.
 
-## Our own repository — what `.github/workflows/fdroid-repo.yml` does
+## Our own repository
 
 An F-Droid repository is a directory of APKs plus a signed index. Anyone can
 host one; F-Droid clients add it by URL. Ours is built from the APKs a release
@@ -55,11 +55,12 @@ run the repository URL is:
 https://whitedns.github.io/WhiteAestherMobile/fdroid/repo
 ```
 
-The workflow runs after a successful Release, and can be run by hand against any
-existing tag. Until those secrets exist it does nothing and says so in a notice:
-publishing here is opt-in, and a release that has not opted in has not failed.
-Once they are set, a key that cannot be decoded *is* a failure and is reported as
-one.
+The [Android CI and Release workflow](../.github/workflows/release.yml) publishes
+the index in the same run after a stable GitHub release is ready. Select the
+`fdroid` operation and enter an existing release tag to publish the index by
+hand. This operation also accepts a prerelease tag. If the signing secrets are
+absent, the job skips publishing and records a notice. An invalid configured
+signing key fails the F-Droid job.
 
 ## The main repository — what stands in the way
 
