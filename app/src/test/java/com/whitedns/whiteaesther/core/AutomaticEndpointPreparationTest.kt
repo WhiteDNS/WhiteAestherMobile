@@ -53,6 +53,96 @@ class AutomaticEndpointPreparationTest {
         assertTrue(backend.tried.isEmpty())
     }
 
+    @Test fun automaticH2FallsBackToTheFirstSniThatCarriesTrafficWithinTheQuickBudget() = runTest {
+        val scans = mutableListOf<String>()
+        val checks = mutableListOf<String>()
+        var elapsed = 0L
+        val backend = object : EndpointDiscoveryBackend {
+            override suspend fun scan(settings: AppSettings, budgetMillis: Long, onProgress: (NativeScanProgress) -> Unit): Result<List<EndpointScanResult>> {
+                val sni = settings.tlsOptions.masqueSni
+                scans += sni
+                if (sni != "speed.cloudflare.com") elapsed += budgetMillis
+                return Result.success(if (sni.isBlank()) emptyList() else listOf(hit))
+            }
+
+            override suspend fun confirm(settings: AppSettings, budgetMillis: Long): Result<EndpointScanResult> {
+                val sni = settings.tlsOptions.masqueSni
+                checks += sni
+                if (sni == "speed.cloudflare.com") return Result.success(hit)
+                elapsed += budgetMillis
+                return Result.failure(IllegalStateException("handshake passed but no traffic"))
+            }
+
+            override fun cancel() = Unit
+        }
+        val result = AutomaticEndpointPreparation(backend,
+            provision = { Result.success(Unit) },
+            prepare = { Result.success(PreparedEngine("172.16.0.2", "", hit.peer)) },
+            nowMillis = { elapsed },
+        ).run(JSONObject(base).put("transport", "h2").toString(), 45_000).getOrThrow()
+
+        assertEquals(listOf("", "chatgpt.com", "speed.cloudflare.com"), scans)
+        assertEquals(listOf("chatgpt.com", "speed.cloudflare.com"), checks)
+        assertEquals("speed.cloudflare.com", JSONObject(result.config).getString("masqueSni"))
+    }
+
+    @Test fun aManualSniAndIpv6OnlyDoNotUseTheFallbackPool() {
+        val h2 = AppSettings(transport = TunnelProtocol.H2)
+        val manual = h2.copy(tlsOptions = TlsOptions(masqueSni = "manual.example"))
+        assertTrue(EndpointDiscovery.profiles(manual, TunnelProtocol.H2, automaticSni = true)
+            .all { it.tlsOptions.masqueSni == "manual.example" })
+        assertTrue(EndpointDiscovery.profiles(h2.copy(addresses = AddressFamily.V6), TunnelProtocol.H2, automaticSni = true)
+            .all { it.tlsOptions.masqueSni.isBlank() })
+    }
+
+    @Test fun aRememberedFallbackSniIsRecheckedBeforeScanning() = runTest {
+        val config = JSONObject(base).put("transport", "h2").toString()
+        val settings = AutomaticEndpointPreparation.settings(config).let {
+            it.copy(tlsOptions = it.tlsOptions.copy(masqueSni = "chatgpt.com"))
+        }
+        val hint = hit.copy(profile = EndpointProbeProfile.from(settings))
+        val backend = object : EndpointDiscoveryBackend {
+            override suspend fun scan(settings: AppSettings, budgetMillis: Long, onProgress: (NativeScanProgress) -> Unit): Result<List<EndpointScanResult>> =
+                error("a traffic-verified hint should avoid scanning")
+
+            override suspend fun confirm(settings: AppSettings, budgetMillis: Long): Result<EndpointScanResult> {
+                assertEquals("chatgpt.com", settings.tlsOptions.masqueSni)
+                assertEquals(hit.peer, settings.customEndpoint)
+                return Result.success(hit)
+            }
+
+            override fun cancel() = Unit
+        }
+        val result = AutomaticEndpointPreparation(backend,
+            provision = { Result.success(Unit) },
+            prepare = { Result.success(PreparedEngine("172.16.0.2", "", hit.peer)) },
+        ).run(config, 30_000, listOf(hint)).getOrThrow()
+        assertEquals("chatgpt.com", JSONObject(result.config).getString("masqueSni"))
+    }
+
+    @Test fun customListResumesAtTheNextNameAndPutsOnlyTheWinnerInTheTlsHostname() = runTest {
+        val names = (1..20).map { "sni$it.example" }
+        val scanned = mutableListOf<String>()
+        val backend = object : EndpointDiscoveryBackend {
+            override suspend fun scan(settings: AppSettings, budgetMillis: Long, onProgress: (NativeScanProgress) -> Unit): Result<List<EndpointScanResult>> {
+                val name = settings.tlsOptions.masqueSni
+                scanned += name
+                return Result.success(if (name == names.last()) listOf(hit) else emptyList())
+            }
+
+            override suspend fun confirm(settings: AppSettings, budgetMillis: Long): Result<EndpointScanResult> = Result.success(hit)
+            override fun cancel() = Unit
+        }
+        val json = JSONObject(base).put("transport", "h2").put("masqueSniPool", names.joinToString("\n"))
+        val result = AutomaticEndpointPreparation(backend,
+            provision = { Result.success(Unit) },
+            prepare = { Result.success(PreparedEngine("172.16.0.2", "", hit.peer)) },
+        ).run(json.toString(), 45_000, nextSni = names.last()).getOrThrow()
+
+        assertEquals(listOf("", names.last()), scanned)
+        assertEquals(names.last(), JSONObject(result.config).getString("masqueSni"))
+    }
+
     @Test fun aChangedNetworkCannotSelectOrPrepareAnOldRoute() = runTest {
         val backend = Backend()
         val result = AutomaticEndpointPreparation(backend,

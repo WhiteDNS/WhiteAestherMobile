@@ -658,6 +658,9 @@
     <string name="tls13_ciphers">TLS 1.3 cipher suites (optional)</string>
     <string name="tls_key_shares">TLS key shares (optional)</string>
     <string name="masque_sni">MASQUE server name (optional)</string>
+    <string name="masque_sni_pool">Automatic MASQUE SNI list</string>
+    <string name="masque_sni_pool_help">Enter up to 64 domain names, one per line or separated by commas or spaces. Used in Automatic mode when the server name above is empty.</string>
+    <string name="masque_sni_pool_error">Enter up to 64 valid domain names, without URLs, ports or IP addresses.</string>
     <string name="warp_api_host">WARP API host (optional)</string>
     <string name="warp_api_sni">WARP API server name (optional)</string>
     <string name="chain_automatic">Automatic node</string>

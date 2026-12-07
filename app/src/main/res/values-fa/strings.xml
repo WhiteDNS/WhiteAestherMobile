@@ -652,6 +652,9 @@
     <string name="tls13_ciphers">مجموعه رمزهای TLS 1.3 (اختیاری)</string>
     <string name="tls_key_shares">کلیدهای ارسالی TLS (اختیاری)</string>
     <string name="masque_sni">نام سرور MASQUE (اختیاری)</string>
+    <string name="masque_sni_pool">فهرست خودکار SNI برای MASQUE</string>
+    <string name="masque_sni_pool_help">تا ۶۴ دامنه وارد کنید. هر دامنه را در یک خط بنویسید یا با ویرگول یا فاصله جدا کنید. این فهرست در حالت خودکار و وقتی کادر نام سرور بالا خالی باشد استفاده می‌شود.</string>
+    <string name="masque_sni_pool_error">تا ۶۴ نام دامنهٔ معتبر وارد کنید. نشانی وب، پورت و آدرس IP پذیرفته نمی‌شوند.</string>
     <string name="warp_api_host">نام میزبان API وارپ (اختیاری)</string>
     <string name="warp_api_sni">نام سرور TLS برای API وارپ (اختیاری)</string>
     <string name="chain_automatic">نود خودکار</string>

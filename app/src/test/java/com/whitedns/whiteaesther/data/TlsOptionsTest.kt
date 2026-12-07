@@ -7,6 +7,23 @@ import org.junit.Test
 import java.util.Base64
 
 class TlsOptionsTest {
+    @Test fun automaticSniListAcceptsManyDomainsAndRoundTripsSeparatelyFromTheOverride() {
+        val names = (1..64).map { "sni$it.example" }
+        val raw = names.joinToString("\n") + ", SNI1.example.، sni2.example"
+        val options = TlsOptions(masqueSni = "manual.example", masqueSniPool = raw)
+        assertEquals(names, options.masqueSniCandidates())
+        assertNull(options.validationError(false, false))
+        val json = JSONObject()
+        options.applyTo(json)
+        assertEquals("manual.example", json.getString("masqueSni"))
+        assertEquals(options, TlsOptions.decode(options.encode()))
+        assertEquals(R.string.masque_sni_pool_error,
+            options.copy(masqueSniPool = "$raw,extra.example").validationError(false, false))
+        for (invalid in listOf("https://example.org", "example.org:443", "192.0.2.1", "example.org..")) {
+            assertEquals(R.string.masque_sni_pool_error,
+                options.copy(masqueSniPool = invalid).validationError(false, false))
+        }
+    }
     @Test fun newApiAndTlsOptionsSurviveStorageAndAutomaticRecipeSelection() {
         val options = TlsOptions(
             enrollAddress = "192.0.2.10:8443", apiHost = "api.example.test",

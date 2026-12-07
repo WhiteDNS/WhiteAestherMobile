@@ -1861,6 +1861,11 @@ fun StealthScreen(
                     SettingsPlainField(settings.tlsOptions.masqueSni, "masque-sni-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSni = it)))
                     }
+                    Text(stringResource(R.string.masque_sni_pool), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueSniPool, "masque-sni-pool-field", singleLine = false) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSniPool = it)))
+                    }
+                    Note(stringResource(R.string.masque_sni_pool_help))
                     Text(stringResource(R.string.warp_api_host), style = AetherTheme.type.Small, color = colors.text2)
                     SettingsPlainField(settings.tlsOptions.apiHost, "warp-api-host-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(apiHost = it)))
@@ -2018,6 +2023,7 @@ private fun LanCredentialField(
 private fun SettingsPlainField(
     value: String,
     tag: String,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     var text by rememberSaveable(tag) { mutableStateOf(value) }
@@ -2027,7 +2033,7 @@ private fun SettingsPlainField(
     LaunchedEffect(value, editing) {
         if (!editing) text = value
     }
-    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }) { entered ->
+    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }, singleLine = singleLine) { entered ->
         text = entered
         onValueChange(entered)
     }
@@ -2045,6 +2051,7 @@ internal fun PlainField(
     value: String,
     tag: String,
     modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -2058,7 +2065,9 @@ internal fun PlainField(
             .testTag(tag),
         interactionSource = interaction,
         textStyle = AetherTheme.type.Data.copy(color = colors.text),
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 3,
+        maxLines = if (singleLine) 1 else 8,
         shape = RoundedCornerShape(14.dp),
         colors = TextFieldDefaults.colors(
             focusedContainerColor = colors.ink1,

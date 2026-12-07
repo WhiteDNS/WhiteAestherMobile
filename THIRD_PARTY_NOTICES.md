@@ -82,7 +82,7 @@ Shipped as `libwhiteaestherchain.so`.
 No GPL-3.0 component is committed to this repository. The chain's two are
 fetched at build time, at the exact revisions above, by `native/chain/setup.ps1`;
 psiphon-tunnel-core is resolved as a pinned maven dependency from Psiphon's own
-distribution, and its source for that version is the `v2.0.41` tag of the
+distribution, and its source for that version is the `v2.0.44` tag of the
 repository named above. Those
 revisions are pinned in that script, so the source corresponding to any binary
 we ship can be obtained by running it, or by fetching the revisions directly
@@ -94,10 +94,10 @@ The GPL-3.0 text is in [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt).
 
 The Psiphon carrier is
 [Psiphon-Labs/psiphon-tunnel-core](https://github.com/Psiphon-Labs/psiphon-tunnel-core),
-taken as `ca.psiphon:psiphontunnel:2.0.41` from Psiphon's own maven
+taken as `ca.psiphon:psiphontunnel:2.0.44` from Psiphon's own maven
 distribution at
 `https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/master`,
-which corresponds to the `v2.0.41` tag of the source repository.
+which corresponds to the `v2.0.44` tag of the source repository.
 
 Unmodified. It runs in its own process (`:psiphon`) and this app talks to it
 through the library's published `PsiphonTunnel` API only.

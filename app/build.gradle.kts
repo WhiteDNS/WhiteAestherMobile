@@ -255,7 +255,7 @@ dependencies {
     // relaxed about there. It runs in its own process -- see PsiphonService --
     // because it is Go, and the exit chain is already the one Go runtime this
     // process is allowed to have.
-    implementation("ca.psiphon:psiphontunnel:2.0.41")
+    implementation("ca.psiphon:psiphontunnel:2.0.44")
 
     // Tor, as a third carrier. Guardian Project's build, which is Orbot's,
     // rather than a cross-compile of our own: tor needs openssl, libevent and
