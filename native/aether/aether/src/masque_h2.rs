@@ -540,7 +540,7 @@ async fn prove_data_plane(
                         let _ = recv_body.flow_control().release_capacity(chunk.len());
                         capsules.push(&chunk);
                         loop {
-                            match capsules.next() {
+                            match capsules.next_capsule() {
                                 Ok(Some(Capsule::Datagram(_))) => {
                                     probe_successes += 1;
                                     if probe_successes >= DATA_PROBE_REQUIRED_SUCCESSES {
@@ -580,6 +580,17 @@ async fn sleep_until_deadline(deadline: Option<Instant>) {
     }
 }
 
+fn retry_connect_ip_status(status: http::StatusCode, attempts: usize) -> bool {
+    status == http::StatusCode::BAD_REQUEST && attempts < 4
+}
+
+#[test]
+fn only_an_http_400_reopens_the_connection_within_the_attempt_budget() {
+    assert!(retry_connect_ip_status(http::StatusCode::BAD_REQUEST, 1));
+    assert!(!retry_connect_ip_status(http::StatusCode::BAD_REQUEST, 4));
+    assert!(!retry_connect_ip_status(http::StatusCode::FORBIDDEN, 1));
+}
+
 pub async fn run(
     cfg: H2TunnelConfig,
     internals: Internals,
@@ -607,72 +618,90 @@ pub async fn run(
         );
     }
 
-    let tls = connect_tls(&cfg, frag_cfg).await?;
-    let post_quantum = tls::negotiated_post_quantum(tls.ssl());
-    log_or_debug(
-        quiet,
-        format!(
-            "[h2] tls established; alpn={}; key group={}",
-            String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
-            tls::negotiated_group(tls.ssl())
-        ),
-    );
+    let mut attempts = 0;
+    let (response, send_stream, mut ping_pong, _driver_guard, post_quantum) = loop {
+        attempts += 1;
+        let tls = connect_tls(&cfg, frag_cfg).await?;
+        let post_quantum = tls::negotiated_post_quantum(tls.ssl());
+        log_or_debug(
+            quiet,
+            format!(
+                "[h2] tls established; alpn={}; key group={}",
+                String::from_utf8_lossy(tls.ssl().selected_alpn_protocol().unwrap_or(b"")),
+                tls::negotiated_group(tls.ssl())
+            ),
+        );
 
-    let (h2, mut connection) = h2_builder()
-        .handshake(tls)
-        .await
-        .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
+        let (h2, mut connection) = h2_builder()
+            .handshake(tls)
+            .await
+            .map_err(|e| AetherError::Masque(format!("h2 handshake: {e}")))?;
 
-    // Worth saying out loud: this is the ceiling on a download, at
-    // window / round-trip-time, and it is the first thing to look at when the
-    // HTTP/2 carrier is slower than the line underneath it.
-    log_or_debug(
-        quiet,
-        format!(
-            "[h2] flow control: stream window {}KB, connection window {}KB, max frame {}KB",
-            crate::sysprofile::h2_stream_window_bytes() / 1024,
-            crate::sysprofile::h2_connection_window_bytes() / 1024,
-            H2_MAX_FRAME_SIZE / 1024,
-        ),
-    );
+        // Worth saying out loud: this is the ceiling on a download, at
+        // window / round-trip-time, and it is the first thing to look at when the
+        // HTTP/2 carrier is slower than the line underneath it.
+        log_or_debug(
+            quiet,
+            format!(
+                "[h2] flow control: stream window {}KB, connection window {}KB, max frame {}KB",
+                crate::sysprofile::h2_stream_window_bytes() / 1024,
+                crate::sysprofile::h2_connection_window_bytes() / 1024,
+                H2_MAX_FRAME_SIZE / 1024,
+            ),
+        );
 
-    let mut ping_pong = connection
-        .ping_pong()
-        .ok_or_else(|| AetherError::Masque("h2 connection does not support ping".into()))?;
+        let ping_pong = connection
+            .ping_pong()
+            .ok_or_else(|| AetherError::Masque("h2 connection does not support ping".into()))?;
 
-    let driver_handle = tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            log::debug!("[h2] connection driver ended: {e}");
+        let driver_handle = tokio::spawn(async move {
+            if let Err(e) = connection.await {
+                log::debug!("[h2] connection driver ended: {e}");
+            }
+        });
+        let _driver_guard = AbortOnDrop(driver_handle.abort_handle());
+
+        let mut h2 = h2
+            .ready()
+            .await
+            .map_err(|e| AetherError::Masque(format!("h2 ready: {e}")))?;
+
+        let req = build_connect_request(&cfg)?;
+
+        let (resp_fut, send_stream) = h2
+            .send_request(req, false)
+            .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
+        log_or_debug(
+            quiet,
+            format!("[h2] connect-ip request sent to {}", cfg.authority),
+        );
+
+        let response = resp_fut
+            .await
+            .map_err(|e| AetherError::Masque(format!("await response: {e}")))?;
+        let status = response.status();
+        log_or_debug(
+            quiet,
+            format!("[h2] connect-ip status: {}", status.as_u16()),
+        );
+        if retry_connect_ip_status(status, attempts) {
+            log::debug!(
+                "[h2] {} replied with 400; opening a new connection",
+                cfg.peer
+            );
+            continue;
         }
-    });
-    let _driver_guard = AbortOnDrop(driver_handle.abort_handle());
-
-    let mut h2 = h2
-        .ready()
-        .await
-        .map_err(|e| AetherError::Masque(format!("h2 ready: {e}")))?;
-
-    let req = build_connect_request(&cfg)?;
-
-    let (resp_fut, send_stream) = h2
-        .send_request(req, false)
-        .map_err(|e| AetherError::Masque(format!("send_request: {e}")))?;
-    log_or_debug(
-        quiet,
-        format!("[h2] connect-ip request sent to {}", cfg.authority),
-    );
-
-    let response = resp_fut
-        .await
-        .map_err(|e| AetherError::Masque(format!("await response: {e}")))?;
-    let status = response.status();
-    log_or_debug(
-        quiet,
-        format!("[h2] connect-ip status: {}", status.as_u16()),
-    );
-    if !status.is_success() {
-        return Err(AetherError::Masque(describe_refusal(&response)));
-    }
+        if !status.is_success() {
+            return Err(AetherError::Masque(describe_refusal(&response)));
+        }
+        break (
+            response,
+            send_stream,
+            ping_pong,
+            _driver_guard,
+            post_quantum,
+        );
+    };
 
     let mut recv_body = response.into_body();
     let mut capsules = CapsuleParser::new();
@@ -938,7 +967,7 @@ fn drain_capsules(
 ) -> bool {
     let mut delivered = false;
     loop {
-        match capsules.next() {
+        match capsules.next_capsule() {
             Ok(Some(Capsule::Datagram(payload))) => {
                 let pkt = match masque::strip_datagram_context(&payload) {
                     Some(inner) => inner,
@@ -1121,7 +1150,7 @@ mod tests {
             while let Some(Ok(chunk)) = body.data().await {
                 let _ = body.flow_control().release_capacity(chunk.len());
                 capsules.push(&chunk);
-                while let Ok(Some(capsule)) = capsules.next() {
+                while let Ok(Some(capsule)) = capsules.next_capsule() {
                     if let Capsule::Datagram(packet) = capsule {
                         probes += 1;
                         if probes == 1 {

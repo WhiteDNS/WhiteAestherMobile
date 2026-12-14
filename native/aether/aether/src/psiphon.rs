@@ -71,7 +71,7 @@ fn region() -> Option<String> {
         .filter(|value| value.len() == 2 && value.chars().all(|c| c.is_ascii_alphabetic()))
 }
 
-fn ready_timeout() -> Duration {
+pub(crate) fn ready_timeout() -> Duration {
     let secs = std::env::var("AETHER_PSIPHON_READY_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
@@ -487,11 +487,22 @@ fn effective_ip(socks: SocketAddr) -> std::net::IpAddr {
     }
 }
 
+#[cfg(test)]
 fn build_config(
     state: &Path,
     socks: SocketAddr,
     http: Option<SocketAddr>,
     upstream: Option<String>,
+) -> Result<String> {
+    build_config_for_region(state, socks, http, upstream, region().as_deref())
+}
+
+fn build_config_for_region(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    egress_region: Option<&str>,
 ) -> Result<String> {
     let mut map = serde_json::Map::new();
 
@@ -617,7 +628,7 @@ fn build_config(
         }
     }
 
-    if let Some(code) = region() {
+    if let Some(code) = egress_region {
         log::info!("[*] psiphon is asked to leave from {code}");
         map.insert("EgressRegion".into(), serde_json::Value::from(code));
     }
@@ -728,12 +739,37 @@ pub async fn start(
     http: Option<SocketAddr>,
     upstream: Option<String>,
 ) -> Result<Running> {
+    start_with_region(state, socks, http, upstream, region().as_deref()).await
+}
+
+pub(crate) async fn start_for_region(
+    state: &Path,
+    upstream: Option<String>,
+    region: &str,
+) -> Result<Running> {
+    start_with_region(
+        state,
+        "127.0.0.1:0".parse().unwrap(),
+        None,
+        upstream,
+        Some(region),
+    )
+    .await
+}
+
+async fn start_with_region(
+    state: &Path,
+    socks: SocketAddr,
+    http: Option<SocketAddr>,
+    upstream: Option<String>,
+    egress_region: Option<&str>,
+) -> Result<Running> {
     let exe = binary().ok_or_else(|| AetherError::Other(install_hint()))?;
 
     std::fs::create_dir_all(state)
         .map_err(|e| AetherError::Other(format!("psiphon state dir {}: {e}", state.display())))?;
 
-    let config = build_config(state, socks, http, upstream)?;
+    let config = build_config_for_region(state, socks, http, upstream, egress_region)?;
     let config_path = state.join("aether-psiphon.json");
     std::fs::write(&config_path, config)
         .map_err(|e| AetherError::Other(format!("psiphon config could not be saved: {e}")))?;
