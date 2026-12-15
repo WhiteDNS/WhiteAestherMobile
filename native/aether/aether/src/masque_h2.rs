@@ -891,7 +891,8 @@ async fn close_sender(
         if sender_tx.send(SenderMsg::Finish).await.is_ok() {
             let _ = outcome.await;
         }
-    }).await;
+    })
+    .await;
 }
 
 /// Owns the request stream and is the only thing that writes to it, so capsules
