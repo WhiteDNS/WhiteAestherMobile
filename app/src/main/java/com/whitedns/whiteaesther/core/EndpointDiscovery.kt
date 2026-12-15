@@ -95,6 +95,7 @@ class EndpointDiscovery(
         targetVerified: Int = 3,
         automaticSni: Boolean = false,
         nextSni: String? = null,
+        fixedTransport: Boolean = false,
         onUpdate: (DiscoveryUpdate) -> Unit,
     ): DiscoveryUpdate {
         val started = nowMillis()
@@ -104,6 +105,7 @@ class EndpointDiscovery(
             else -> 210_000L
         }
         val profiles = profiles(settings, first, automaticSni, nextSni)
+            .filter { !fixedTransport || it.transport == first }
         val handoff = settings.tlsOptions.masqueHandshakeVia.isNotBlank()
         val sniPool = settings.tlsOptions.masqueSni.isBlank() && profiles.any { it.tlsOptions.masqueSni.isNotBlank() }
         val quickScanBudget = if (handoff) 30_000L else if (sniPool) 8_000L else 18_000L

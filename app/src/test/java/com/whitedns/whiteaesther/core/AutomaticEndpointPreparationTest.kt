@@ -41,6 +41,20 @@ class AutomaticEndpointPreparationTest {
         assertEquals(result.config, prepared)
     }
 
+    @Test fun retryOnH3DoesNotReuseOrScanH2WhenH3Fails() = runTest {
+        val backend = Backend()
+        val retry = JSONObject(base).put("fixedTransport", true).toString()
+        val h2 = AutomaticEndpointPreparation.settings(base).copy(transport = TunnelProtocol.H2)
+        val result = AutomaticEndpointPreparation(backend,
+            provision = { Result.success(Unit) },
+            prepare = { error("Retry must not start a tunnel on H2") },
+        ).run(retry, 100_000, listOf(hit.copy(profile = EndpointProbeProfile.from(h2))))
+
+        assertTrue(result.isFailure)
+        assertTrue(backend.tried.isNotEmpty())
+        assertTrue(backend.tried.all { it == TunnelProtocol.H3 })
+    }
+
     @Test fun identityFailureDoesNotStartScansOrTryRegisteringPerProfile() = runTest {
         val backend = Backend()
         var attempts = 0

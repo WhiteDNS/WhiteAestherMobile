@@ -887,9 +887,11 @@ async fn close_sender(
     sender_tx: &mpsc::Sender<SenderMsg>,
     outcome: &mut oneshot::Receiver<Result<()>>,
 ) {
-    if sender_tx.send(SenderMsg::Finish).await.is_ok() {
-        let _ = tokio::time::timeout(SENDER_CLOSE_GRACE, outcome).await;
-    }
+    let _ = tokio::time::timeout(SENDER_CLOSE_GRACE, async {
+        if sender_tx.send(SenderMsg::Finish).await.is_ok() {
+            let _ = outcome.await;
+        }
+    }).await;
 }
 
 /// Owns the request stream and is the only thing that writes to it, so capsules
@@ -1027,6 +1029,16 @@ fn bytes_to_ip(version: u8, bytes: &[u8]) -> Option<IpAddr> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn closing_does_not_wait_forever_for_a_full_sender_queue() {
+        let (sender, _receiver) = mpsc::channel(1);
+        assert!(sender.try_send(SenderMsg::Finish).is_ok());
+        let (_complete, mut outcome) = oneshot::channel();
+        tokio::time::timeout(Duration::from_secs(2), close_sender(&sender, &mut outcome))
+            .await
+            .expect("closing must return even when the sender cannot drain");
+    }
 
     async fn local_tls_peer(
         alpn: Option<&'static [u8]>,

@@ -38,6 +38,7 @@ class AutomaticEndpointPreparation(
         val discovered = EndpointDiscovery(backend, networkUnchanged, nowMillis).discover(
             settings, settings.transport, hints, budgetMillis = remaining, targetVerified = 1, automaticSni = true,
             nextSni = nextSni,
+            fixedTransport = JSONObject(base).optBoolean("fixedTransport"),
             onUpdate = onUpdate,
         )
         if (!networkUnchanged() || discovered.stage != DiscoveryStage.COMPLETE) {
