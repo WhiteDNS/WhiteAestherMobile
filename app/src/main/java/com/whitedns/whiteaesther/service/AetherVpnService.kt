@@ -21,7 +21,6 @@ import com.whitedns.whiteaesther.MainActivity
 import com.whitedns.whiteaesther.core.ChainConfig
 import com.whitedns.whiteaesther.core.ChainController
 import com.whitedns.whiteaesther.core.NativeAetherBridge
-import com.whitedns.whiteaesther.core.NativeEngineListener
 import com.whitedns.whiteaesther.core.NativeSocketProtector
 import com.whitedns.whiteaesther.core.AetherCarrierClient
 import com.whitedns.whiteaesther.core.CarrierClient
@@ -892,8 +891,9 @@ class AetherVpnService : VpnService() {
 
         // With the chain on, the engine coming up is the halfway point rather
         // than the destination, so the two paths report different things.
-        val tunnelUp = CompletableDeferred<Unit>()
-        val listener = NativeEngineListener {
+        val tunnelUp = CompletableDeferred<Boolean?>()
+        val listener: (Boolean?) -> Unit = listener@{ postQuantum ->
+            if (sessionGeneration != generation) return@listener
             // First, and straight from the engine's thread: the leash reads this
             // to know the engine got there, whatever happens after it.
             autoEngineUp = true
@@ -905,9 +905,9 @@ class AetherVpnService : VpnService() {
             )
             rememberWorkingTransport(engineConfig)
             if (viaMihomo) {
-                tunnelUp.complete(Unit)
+                tunnelUp.complete(postQuantum)
             } else {
-                reportConnected(mode, peer, connectedMessage(mode, engineConfig))
+                reportConnected(mode, peer, connectedMessage(mode, engineConfig), postQuantum = postQuantum)
             }
         }
 
@@ -1122,6 +1122,7 @@ class AetherVpnService : VpnService() {
             JSONObject(proxyMode)
                 .put("upstreamProxy", "socks5://127.0.0.1:$upstream")
                 .put("transport", TunnelProtocol.H2.wireName)
+                .put("fixedTransport", true)
                 .toString()
         }.getOrDefault(proxyMode)
     }
@@ -1353,8 +1354,8 @@ class AetherVpnService : VpnService() {
                 // on is a fact about this network -- the one the engine path
                 // records too, and what the next attempt starts with. Behind
                 // another hop the framing is forced, and says nothing.
-                if (hop == Carrier.AETHER && upstream == 0) {
-                    rememberWorkingTransport(carrierEngineConfig(configJson, upstream))
+                if (client is AetherCarrierClient && upstream == 0) {
+                    client.preparedConfig?.let(::rememberWorkingTransport)
                 }
                 watchHop(hop, client, configJson, mode, sessionGeneration, attempt)
             }
@@ -1404,6 +1405,7 @@ class AetherVpnService : VpnService() {
                 null,
                 sayNow(R.string.status_carrier_carries, pathLabel()),
                 carrierSocksPort = port,
+                postQuantum = startedHops.firstNotNullOfOrNull { (_, client) -> client.state.value.postQuantum },
             )
 
             // Watched rather than assumed. The carrier is in another process and can
@@ -1562,6 +1564,7 @@ class AetherVpnService : VpnService() {
      */
     private fun advanceAuto(sessionGeneration: Long, mode: EngineMode, reason: String) {
         autoMode = mode
+        if (AutoPlanner.h2KeepaliveFailed(reason)) lastEngineFailure = reason
         if (autoConnected) {
             EngineLog.record(LogLevel.WARN, "auto", "the connection dropped ($reason); looking again")
             autoSteps = emptyList()
@@ -1746,6 +1749,9 @@ class AetherVpnService : VpnService() {
      * cut off before it could finish.
      */
     private fun autoEngineConfig(base: String, step: AutoStep.Engine): String {
+        if (!step.deep && autoEngineAttempt == 0 && AutoPlanner.h2KeepaliveFailed(lastEngineFailure)) {
+            return raceEngineConfig(AutoRoute.AETHER_H3_QUICK)
+        }
         val proven = autoRemembered?.takeIf {
             it.engineTransport != null && !step.deep && autoEngineAttempt == 0 &&
                 (it != AutoRoute.AETHER_H2_IPV6 || runCatching { JSONObject(base).optString("ipScan") != "v4" }.getOrDefault(false))
@@ -1870,6 +1876,7 @@ class AetherVpnService : VpnService() {
                 null,
                 sayNow(R.string.status_carrier_carries, sayNow(carrier.label)),
                 carrierSocksPort = winner.port,
+                postQuantum = winner.client.state.value.postQuantum,
             )
             awaitCancellation()
         } finally {
@@ -2088,7 +2095,13 @@ class AetherVpnService : VpnService() {
         AutoPlanner.automaticBase(baseConfigJson ?: "{}"),
         route,
         deep = route.fullSearch,
-    )
+    ).let { config ->
+        if (route == AutoRoute.AETHER_H3_QUICK && AutoPlanner.h2KeepaliveFailed(lastEngineFailure)) {
+            JSONObject(config).put("fixedTransport", true).toString()
+        } else {
+            config
+        }
+    }
 
     /**
      * Buys the engine an identity over a carrier that is already working.
@@ -2166,6 +2179,7 @@ class AetherVpnService : VpnService() {
     /** Remembers [route] for this network, which is what makes the next connect here quick. */
     private fun autoWon(route: AutoRoute) {
         if (!automatic) return
+        lastEngineFailure = null
         autoConnected = true
         autoToken += 1
         autoPasses = 0
@@ -2280,8 +2294,8 @@ class AetherVpnService : VpnService() {
         chainSettings: ChainSettings,
         peer: String?,
         tun: ParcelFileDescriptor?,
-        listener: NativeEngineListener,
-        tunnelUp: CompletableDeferred<Unit>,
+        listener: (Boolean?) -> Unit,
+        tunnelUp: CompletableDeferred<Boolean?>,
         mode: EngineMode,
         sessionGeneration: Long,
         inbound: ChainConfig.ProxyInbound? = null,
@@ -2424,6 +2438,7 @@ class AetherVpnService : VpnService() {
             // This process is outside the interface here, so the exit address
             // is asked through the engine's listener, or it reports the real one.
             carrierSocksPort = if (rulesOnly) socksPort else null,
+            postQuantum = if (engine?.isActive == true) tunnelUp.await() else null,
         )
 
         // The chain lives exactly as long as the route underneath it. When that
@@ -2479,6 +2494,7 @@ class AetherVpnService : VpnService() {
         peer: String?,
         message: String,
         carrierSocksPort: Int? = null,
+        postQuantum: Boolean? = null,
     ) {
         // Automatic names what it chose. The user never picked it, so
         // "connected" alone would leave them no way to know which route is
@@ -2507,6 +2523,7 @@ class AetherVpnService : VpnService() {
                 connectedAtMillis = System.currentTimeMillis(),
                 carrierSocksPort = carrierSocksPort,
                 path = pathStatus(),
+                postQuantum = postQuantum,
             ),
         )
         updateNotification(mode, said)
@@ -2960,7 +2977,17 @@ class AetherVpnService : VpnService() {
         }
 
         val delayMs = reconnectDelayMs(reconnectAttempt)
-        val nextConfig = configForAttempt(baseConfigJson ?: configJson, reconnectAttempt)
+        val base = baseConfigJson ?: configJson
+        val retryConfig = if (reconnectAttempt == 1 && transportOf(base) == "auto" &&
+            AutoPlanner.h2KeepaliveFailed(reason)) {
+            AutoPlanner.engineConfig(AutoPlanner.automaticBase(base), AutoRoute.AETHER_H3_QUICK, deep = false)
+        } else {
+            configForAttempt(base, reconnectAttempt)
+        }
+        val nextConfig = JSONObject(retryConfig)
+            .put("fixedTransport", true)
+            .apply { if (secondCarrier == Carrier.AETHER) put("transport", TunnelProtocol.H2.wireName) }
+            .toString()
         val transport = transportOf(nextConfig).uppercase()
         val message =
             "$reason · retry $reconnectAttempt of $MAX_RECONNECT_ATTEMPTS on $transport in ${delayMs / 1_000}s"

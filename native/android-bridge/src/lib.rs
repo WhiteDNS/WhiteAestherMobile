@@ -177,6 +177,16 @@ struct BridgeConfig {
     #[serde(default)]
     masque_sni: String,
     #[serde(default)]
+    masque_sni_pool: String,
+    #[serde(default)]
+    masque_opener: String,
+    #[serde(default)]
+    masque_nat64: String,
+    #[serde(default)]
+    masque_wom_http3: bool,
+    #[serde(default)]
+    masque_handshake_via: String,
+    #[serde(default)]
     api_host: String,
     #[serde(default)]
     api_sni: String,
@@ -184,6 +194,8 @@ struct BridgeConfig {
     tls13_ciphers: String,
     #[serde(default)]
     tls_key_shares: String,
+    #[serde(default)]
+    masque_pq_only: bool,
     #[serde(default)]
     tls_sigalgs: String,
     #[serde(default)]
@@ -323,7 +335,7 @@ fn default_true() -> bool {
 
 impl BridgeConfig {
     fn parse(raw: &str) -> Result<Self, String> {
-        let config: Self = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+        let mut config: Self = serde_json::from_str(raw).map_err(|error| error.to_string())?;
         if !matches!(config.mode.as_str(), "proxy" | "tun") {
             return Err("mode must be proxy or tun".into());
         }
@@ -364,6 +376,24 @@ impl BridgeConfig {
         }
         if !matches!(config.hello_shape.as_str(), "" | "records" | "compact") {
             return Err("helloShape must be empty, records or compact".into());
+        }
+        aether::opener::validate(&config.masque_opener).map_err(|error| error.to_string())?;
+        aether::nat64::parse(&config.masque_nat64).map_err(|error| error.to_string())?;
+        if !config.masque_handshake_via.trim().is_empty() {
+            if !config.masque_handshake_via.contains("://") {
+                return Err("On Android the handshake helper must be a SOCKS5 or HTTP URL".into());
+            }
+            aether::handoff::validate_options(
+                &config.masque_handshake_via,
+                matches!(config.transport.as_str(), "h3" | "mim")
+                    || (config.transport == "wom" && config.masque_wom_http3),
+                matches!(
+                    aether::prober::IpScan::parse(&config.ip_scan),
+                    aether::prober::IpScan::V6
+                ),
+                !config.upstream_proxy.trim().is_empty(),
+            )
+            .map_err(|error| error.to_string())?;
         }
         if config.fragment_tls {
             validate_fragment_range(&config.fragment_size, 1, 16384, "fragmentSize")?;
@@ -420,6 +450,31 @@ impl BridgeConfig {
                 return Err(format!("{name} must be a domain name"));
             }
         }
+        if config.masque_sni.trim().is_empty() && !config.masque_sni_pool.trim().is_empty() {
+            let pool = &config.masque_sni_pool;
+            if pool.len() > 16_384
+                || pool
+                    .chars()
+                    .any(|c| c.is_control() && !matches!(c, '\r' | '\n' | '\t'))
+            {
+                return Err("masqueSniPool contains an invalid value".into());
+            }
+            let mut names = Vec::new();
+            for raw in pool
+                .split(|c: char| c.is_whitespace() || matches!(c, ',' | '،'))
+                .filter(|name| !name.is_empty())
+            {
+                let name = aether::quic::masque_sni_of(&raw.to_ascii_lowercase())
+                    .map_err(|error| error.to_string())?;
+                if !names.contains(&name) {
+                    names.push(name);
+                    if names.len() > 64 {
+                        return Err("masqueSniPool has more than 64 names".into());
+                    }
+                }
+            }
+            config.masque_sni = names.join(",");
+        }
         if let Some(peer) = config.peer.as_deref() {
             let address = peer
                 .parse::<SocketAddr>()
@@ -460,7 +515,11 @@ impl BridgeConfig {
             peer,
             peer_fallback: self.peer_fallback,
             scan_mode: self.scan_mode.clone(),
-            ip_scan: self.ip_scan.clone(),
+            ip_scan: if self.masque_handshake_via.trim().is_empty() {
+                self.ip_scan.clone()
+            } else {
+                "v4".into()
+            },
             // h2 and h3 are two framings of one protocol, chosen by an
             // environment variable; the rest are different tunnels entirely,
             // each with its own account, endpoints and prober.
@@ -516,7 +575,7 @@ impl BridgeConfig {
         }
 
         std::env::set_var("AETHER_NOIZE", &self.noize);
-        if self.transport == "h2" || self.transport == "wom" {
+        if self.transport == "h2" || (self.transport == "wom" && !self.masque_wom_http3) {
             std::env::set_var("AETHER_MASQUE_HTTP2", "1");
         } else {
             std::env::remove_var("AETHER_MASQUE_HTTP2");
@@ -578,6 +637,10 @@ impl BridgeConfig {
         set_or_clear("AETHER_UPSTREAM", &self.upstream_proxy);
         set_or_clear("AETHER_DNS", &self.dns_servers);
         set_or_clear("AETHER_TLS_GROUPS", &self.tls_groups);
+        set_or_clear(
+            "AETHER_MASQUE_PQ_ONLY",
+            if self.masque_pq_only { "1" } else { "" },
+        );
         set_or_clear("AETHER_TLS_CIPHERS", &self.tls_ciphers);
         set_or_clear(
             "AETHER_DISABLE_GREASE",
@@ -610,6 +673,9 @@ impl BridgeConfig {
         set_or_clear("AETHER_API_ADDRESS", &self.enroll_address);
         std::env::remove_var("AETHER_ENROLL_ADDRESS");
         set_or_clear("AETHER_MASQUE_SNI", &self.masque_sni);
+        set_or_clear("AETHER_OPENER", &self.masque_opener);
+        set_or_clear("AETHER_NAT64", &self.masque_nat64);
+        set_or_clear("AETHER_HANDSHAKE_VIA", &self.masque_handshake_via);
         set_or_clear("AETHER_API_HOST", &self.api_host);
         set_or_clear("AETHER_API_SNI", &self.api_sni);
         set_or_clear("AETHER_TLS13_CIPHERS", &self.tls13_ciphers);
@@ -982,14 +1048,28 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
             // it waiting, and the work went on behind whatever came next.
             let prepared = core_thread("whiteaesther-prepare", || {
                 runtime()?.block_on(Box::pin(async {
+                    let preparation = async {
+                        if config.masque_pq_only {
+                            let limit = config.scan_budget_millis.unwrap_or(6_000).clamp(1, 10_000);
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(limit),
+                                aether::prepare_embedded(&embedded),
+                            )
+                            .await
+                            .map_err(|_| "post-quantum endpoint search timed out".to_string())?
+                            .map_err(|error| error.to_string())
+                        } else {
+                            aether::prepare_embedded(&embedded)
+                                .await
+                                .map_err(|error| error.to_string())
+                        }
+                    };
                     tokio::select! {
                         biased;
                         _ = until_cancelled(&PREPARE_CANCELLED) => {
                             Err("route preparation was cancelled".to_string())
                         }
-                        result = Box::pin(aether::prepare_embedded(&embedded)) => {
-                            result.map_err(|error| error.to_string())
-                        }
+                        result = Box::pin(preparation) => result,
                     }
                 }))
             })?;
@@ -1309,8 +1389,9 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
                         _ = &mut stop_rx => Ok(()),
                         result = &mut engine => result.map_err(|error| error.to_string()),
                         ready = &mut ready_rx => {
-                            if ready.is_ok() {
-                                call_engine_ready(&vm, &listener)
+                            if let Ok(post_quantum) = ready {
+                                let post_quantum = post_quantum && matches!(config.transport.as_str(), "h2" | "h3");
+                                call_engine_ready(&vm, &listener, post_quantum)
                                     .map_err(|error| error.to_string())?;
                             }
                             tokio::select! {
@@ -1390,9 +1471,18 @@ fn call_socket_protector(vm: &JavaVM, listener: &GlobalRef, fd: i32) -> jni::err
     .z()
 }
 
-fn call_engine_ready(vm: &JavaVM, listener: &GlobalRef) -> jni::errors::Result<()> {
+fn call_engine_ready(
+    vm: &JavaVM,
+    listener: &GlobalRef,
+    post_quantum: bool,
+) -> jni::errors::Result<()> {
     let mut env = vm.attach_current_thread()?;
-    env.call_method(listener.as_obj(), "onNativeReady", "()V", &[])?;
+    env.call_method(
+        listener.as_obj(),
+        "onNativeReady",
+        "(Z)V",
+        &[JValue::Bool(post_quantum.into())],
+    )?;
     Ok(())
 }
 
@@ -1551,6 +1641,28 @@ mod tests {
     }
 
     #[test]
+    fn native_sni_pool_reaches_the_engine_unless_a_fixed_name_is_set() {
+        let selection = BridgeConfig::parse(&config(
+            r#","masqueSniPool":"first.example، second.example""#,
+        ))
+        .unwrap();
+        assert_eq!(selection.masque_sni, "first.example,second.example");
+        let repeated = format!(r#","masqueSniPool":"{}""#, "FIRST.example ".repeat(65));
+        assert_eq!(
+            BridgeConfig::parse(&config(&repeated)).unwrap().masque_sni,
+            "first.example"
+        );
+        let fixed = BridgeConfig::parse(&config(
+            r#","masqueSni":"fixed.example","masqueSniPool":"first.example,second.example""#,
+        ))
+        .unwrap();
+        assert_eq!(fixed.masque_sni, "fixed.example");
+        assert!(
+            BridgeConfig::parse(&config(r#","masqueSniPool":"https://invalid.example""#)).is_err()
+        );
+    }
+
+    #[test]
     fn validates_proxy_port_and_mode() {
         let valid = r#"{"mode":"proxy","configPath":"aether.toml","listenPort":1819}"#;
         assert!(BridgeConfig::parse(valid).is_ok());
@@ -1610,7 +1722,7 @@ mod tests {
         // Pinned deliberately. The engine version crosses into the app's
         // diagnostics and its update notice, and an engine bump that nobody
         // noticed is one nobody tested on a phone either.
-        assert_eq!(aether::version(), "2.4.0");
+        assert_eq!(aether::version(), "2.5.0");
     }
 
     #[test]
@@ -1715,6 +1827,48 @@ mod tests {
             assert!(std::env::var(variable).is_err(), "{variable}");
         }
         assert!(BridgeConfig::parse(&config(r#", "masqueSni":"192.0.2.1""#)).is_err());
+    }
+
+    #[test]
+    fn newer_masque_options_are_validated_and_cleared_between_sessions() {
+        let parsed =
+            BridgeConfig::parse(&config(r#", "masqueOpener":"stun","masqueNat64":"GB""#)).unwrap();
+        parsed.apply_environment();
+        assert_eq!(std::env::var("AETHER_OPENER").as_deref(), Ok("stun"));
+        assert_eq!(std::env::var("AETHER_NAT64").as_deref(), Ok("GB"));
+        BridgeConfig::parse(&config(""))
+            .unwrap()
+            .apply_environment();
+        assert!(std::env::var("AETHER_OPENER").is_err());
+        assert!(std::env::var("AETHER_NAT64").is_err());
+        assert!(BridgeConfig::parse(&config(r#", "masqueOpener":"unknown""#)).is_err());
+        assert!(BridgeConfig::parse(&config(r#", "masqueNat64":"ZZ""#)).is_err());
+    }
+
+    #[test]
+    fn wom_keeps_http2_for_old_profiles_and_can_use_http3() {
+        for (options, expected_h2) in [("", true), (r#","masqueWomHttp3":true"#, false)] {
+            let config = format!(
+                r#"{{"mode":"proxy","configPath":"aether.toml","transport":"wom"{options}}}"#
+            );
+            BridgeConfig::parse(&config).unwrap().apply_environment();
+            assert_eq!(std::env::var("AETHER_MASQUE_HTTP2").is_ok(), expected_h2);
+        }
+    }
+
+    #[test]
+    fn an_android_helper_requires_a_proxy_and_an_ipv4_http3_path() {
+        let config = |transport, scan, helper| {
+            format!(
+                r#"{{"mode":"proxy","configPath":"aether.toml","transport":"{transport}","ipScan":"{scan}","masqueHandshakeVia":"{helper}"}}"#
+            )
+        };
+        let helper = "socks5://127.0.0.1:1080";
+        let parsed = BridgeConfig::parse(&config("h3", "both", helper)).unwrap();
+        assert_eq!(parsed.embedded(None).unwrap().ip_scan, "v4");
+        assert!(BridgeConfig::parse(&config("h2", "both", helper)).is_err());
+        assert!(BridgeConfig::parse(&config("h3", "v6", helper)).is_err());
+        assert!(BridgeConfig::parse(&config("h3", "v4", "DE")).is_err());
     }
 
     #[test]

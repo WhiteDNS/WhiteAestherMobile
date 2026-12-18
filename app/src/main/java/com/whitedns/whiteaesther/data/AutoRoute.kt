@@ -555,6 +555,7 @@ object AutoPlanner {
     fun preferredFor(lane: List<AutoRoute>, failure: String?): List<AutoRoute> {
         val wanted = when {
             failure == null -> return lane
+            h2KeepaliveFailed(failure) -> AutoRoute.AETHER_H3_QUICK
             failure.contains("ECH", ignoreCase = true) ->
                 if (lane.indexOf(AutoRoute.AETHER_H2_QUICK) < lane.indexOf(AutoRoute.AETHER_H3_QUICK)) AutoRoute.AETHER_H2_ECH else AutoRoute.AETHER_H3_ECH
             failure.contains("unrecognised name", ignoreCase = true) ||
@@ -565,6 +566,9 @@ object AutoPlanner {
         if (!lane.contains(wanted) || lane.firstOrNull() == wanted) return lane
         return listOf(wanted) + lane.filterNot { it == wanted }
     }
+
+    fun h2KeepaliveFailed(reason: String?) =
+        reason?.contains("h2 keepalive", ignoreCase = true) == true
 
     /**
      * Every carrier route this phone could try, Tor's in the order worth trying them.

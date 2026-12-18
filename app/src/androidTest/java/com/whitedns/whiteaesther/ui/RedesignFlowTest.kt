@@ -1,20 +1,25 @@
 package com.whitedns.whiteaesther.ui
 
+import android.graphics.Bitmap
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.test.espresso.Espresso.pressBack
+import androidx.test.platform.app.InstrumentationRegistry
 import com.whitedns.whiteaesther.AddressPair
 import com.whitedns.whiteaesther.EndpointScannerState
 import com.whitedns.whiteaesther.data.AppSettings
@@ -24,6 +29,7 @@ import com.whitedns.whiteaesther.data.EngineMode
 import com.whitedns.whiteaesther.service.EngineStage
 import com.whitedns.whiteaesther.service.EngineStatus
 import com.whitedns.whiteaesther.ui.theme.WhiteAestherTheme
+import java.io.File
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -59,6 +65,34 @@ class RedesignFlowTest {
         compose.onNodeWithTag("home-mode").assertExists()
         listOf("home-transport", "home-apps", "home-tools", "home-exit-node")
             .forEach { compose.onNodeWithTag(it).assertDoesNotExist() }
+    }
+
+    @Test
+    fun homeShowsPostQuantumProtectionOnlyForTheConnectedSession() {
+        setApp()
+        val badge = compose.onNodeWithTag("home-post-quantum")
+        badge.assertDoesNotExist()
+
+        compose.runOnIdle { status = EngineStatus(EngineStage.CONNECTED, postQuantum = true) }
+        badge.assertIsDisplayed()
+        val orb = compose.onNodeWithTag("connect-orb")
+        assertTrue(badge.fetchSemanticsNode().boundsInRoot.top > orb.fetchSemanticsNode().boundsInRoot.bottom)
+        val target = InstrumentationRegistry.getInstrumentation().targetContext
+        compose.onNodeWithText(target.getString(com.whitedns.whiteaesther.R.string.home_post_quantum)).assertIsDisplayed()
+        File(target.getExternalFilesDir(null), "home-post-quantum.png").outputStream().use {
+            compose.onRoot().captureToImage().asAndroidBitmap().compress(Bitmap.CompressFormat.PNG, 100, it)
+        }
+
+        compose.runOnIdle { status = status.copy(stage = EngineStage.CONNECTING) }
+        badge.assertDoesNotExist()
+
+        compose.runOnIdle { status = EngineStatus(EngineStage.CONNECTED, postQuantum = false) }
+        badge.assertIsDisplayed()
+        compose.onNodeWithText(target.getString(com.whitedns.whiteaesther.R.string.home_post_quantum_inactive)).assertIsDisplayed()
+        compose.onNodeWithText(target.getString(com.whitedns.whiteaesther.R.string.home_post_quantum)).assertDoesNotExist()
+
+        compose.runOnIdle { status = EngineStatus(EngineStage.CONNECTED) }
+        badge.assertDoesNotExist()
     }
 
     @Test

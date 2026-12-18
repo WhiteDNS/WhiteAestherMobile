@@ -381,10 +381,10 @@ pub const MASQUE_GATEWAYS_V4: &[&str] = &[
 ];
 
 pub const MASQUE_VERIFIED_GATEWAYS: &[&str] = &[
-    "162.159.199.1",
-    "162.159.199.2",
     "162.159.198.2",
+    "162.159.199.2",
     "162.159.198.1",
+    "162.159.199.1",
 ];
 
 pub const MASQUE_ALT_PORTS: &[u16] = &[1701, 8095, 500, 4500];
@@ -594,6 +594,10 @@ impl ScanMode {
             strategy.overall_deadline = Duration::from_secs(12);
             strategy.per_probe_timeout = Duration::from_secs(3);
             strategy.concurrency = 8;
+        }
+        if crate::handoff::enabled() {
+            strategy.overall_deadline = crate::handoff::startup_budget(strategy.overall_deadline);
+            strategy.concurrency = strategy.concurrency.min(2);
         }
         strategy
     }
@@ -836,6 +840,37 @@ impl FailureTally {
     }
 }
 
+struct Guise {
+    sni: String,
+    opener: crate::opener::Opener,
+}
+
+fn guises() -> Result<Vec<Guise>> {
+    let names = crate::sni::candidates()?;
+    let openers = if crate::masque_h2::enabled() {
+        vec![crate::opener::Opener::NONE]
+    } else {
+        crate::opener::Opener::candidates()?
+    };
+    let make = |sni: &str, opener| Guise {
+        sni: sni.to_owned(),
+        opener,
+    };
+    let mut result = vec![make(&names[0], openers[0])];
+    result.extend(openers[1..].iter().map(|&opener| make(&names[0], opener)));
+    result.extend(names[1..].iter().map(|name| make(name, openers[0])));
+    Ok(result)
+}
+
+// Keep the first eight gateways on the lead, then vary one of each four.
+fn guise_of(index: usize, turn: usize, count: usize) -> usize {
+    let (group, place) = (index / 4, index % 4);
+    if count < 2 || index < 8 || place != (group + turn % 4) % 4 {
+        return 0;
+    }
+    1 + (group + turn / 4) % (count - 1)
+}
+
 pub async fn hunt_best_gateway(probe: &MasqueProbe, mode: ScanMode) -> Result<ProbeResult> {
     hunt_best_gateway_avoiding(probe, mode, &HashSet::new()).await
 }
@@ -849,6 +884,7 @@ pub async fn hunt_best_gateway_avoiding(
 ) -> Result<ProbeResult> {
     let mut st = mode.strategy();
     st.concurrency = crate::sysprofile::cap_concurrency(st.concurrency);
+    st.early_exit_first |= crate::handoff::enabled();
     let timeout = st.per_probe_timeout;
     let mut effective_ip = probe.ip;
     if probe.ip.want_v6() && !host_has_ipv6().await {
@@ -884,16 +920,27 @@ pub async fn hunt_best_gateway_avoiding(
 
     let ironclad = mode == ScanMode::Ironclad;
 
-    let stream = futures::stream::iter(
-        candidates
-            .into_iter()
-            .map(|(ip, port)| verify_one(probe, ip, port, timeout, ironclad)),
-    )
+    let guises = guises()?;
+    let turn = rand::random::<u32>() as usize;
+    let stream = futures::stream::iter(candidates.into_iter().enumerate().map(
+        |(index, (ip, port))| {
+            let guise = &guises[guise_of(index, turn, guises.len())];
+            async move {
+                let mut attempt = probe.clone();
+                attempt.sni.clone_from(&guise.sni);
+                guise
+                    .opener
+                    .during(verify_one(&attempt, ip, port, timeout, ironclad))
+                    .await
+                    .map(|result| (result, guise))
+            }
+        },
+    ))
     .buffer_unordered(st.concurrency);
     tokio::pin!(stream);
 
     let deadline = Instant::now() + st.overall_deadline;
-    let mut best: Option<ProbeResult> = None;
+    let mut best: Option<(ProbeResult, &Guise)> = None;
     let mut found = 0usize;
     let mut quiet_until: Option<Instant> = None;
     let mut tally = FailureTally::default();
@@ -931,7 +978,9 @@ pub async fn hunt_best_gateway_avoiding(
                         // across the remaining candidates costs the whole budget
                         // and teaches nothing.
                         if best.is_none() {
-                            if let Some((kind, count)) = tally.common_mode() {
+                            if let Some((kind, count)) = tally.common_mode().filter(|(kind, _)| {
+                                guises.len() == 1 || *kind != ProbeFailure::PinMismatch
+                            }) {
                                 log::warn!(
                                     "[-] stopping the scan: {count} of {} probes answered the same                                      way ({}), which is not about the address",
                                     tally.total,
@@ -945,16 +994,23 @@ pub async fn hunt_best_gateway_avoiding(
                         }
                         continue;
                     }
-                    Some(Ok(pr)) => {
+                    Some(Ok((pr, guise))) => {
                         log::info!("[+] candidate ok {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
-                        if st.early_exit_first {
-                            return Ok(pr);
+                        let primary = std::ptr::eq(guise, &guises[0]);
+                        if st.early_exit_first && primary {
+                            best = Some((pr, guise));
+                            break;
                         }
                         best = Some(match best {
-                            Some(cur) if cur.rtt <= pr.rtt => cur,
-                            _ => pr,
+                            Some(cur) if (!std::ptr::eq(cur.1, &guises[0]), cur.0.rtt)
+                                <= (!primary, pr.rtt) => cur,
+                            _ => (pr, guise),
                         });
                         found += 1;
+                        if st.early_exit_first {
+                            quiet_until.get_or_insert_with(|| Instant::now() + timeout);
+                            continue;
+                        }
 
                         if st.target_successes > 0 && found >= st.target_successes && quiet_until.is_none() {
                             log::info!("[+] reached target of {} gateways, selecting best", st.target_successes);
@@ -986,7 +1042,11 @@ pub async fn hunt_best_gateway_avoiding(
     }
 
     match best {
-        Some(pr) => {
+        Some((pr, guise)) => {
+            crate::sni::adopt(&guise.sni);
+            if !crate::masque_h2::enabled() {
+                guise.opener.adopt();
+            }
             log::info!("[+] best gateway {}:{} rtt={:?}", pr.ip, pr.port, pr.rtt);
             Ok(pr)
         }
@@ -1239,6 +1299,17 @@ fn build_candidates(st: &Strategy, ports: &[u16], ip: IpScan, team: bool) -> Vec
     let primary = ports.first().copied().unwrap_or(443);
     let mut out: Vec<(IpAddr, u16)> = Vec::new();
     let mut seen: HashSet<(IpAddr, u16)> = HashSet::new();
+
+    if ip.want_v4() && !team {
+        for &port in ports {
+            for gateway in MASQUE_VERIFIED_GATEWAYS {
+                let address = gateway.parse().expect("a verified gateway address");
+                if seen.insert((address, port)) {
+                    out.push((address, port));
+                }
+            }
+        }
+    }
 
     // Regular WARP's IPv4 scan is its gateways alone; a team's is the seeds, then the ranges.
     let (v4_seeds, ranges) = if team {
@@ -1606,9 +1677,23 @@ mod tests {
     }
 
     #[test]
+    fn upstream_guise_rotation_keeps_first_candidates_on_the_primary() {
+        for turn in 0..16 {
+            assert!((0..8).all(|index| guise_of(index, turn, 4) == 0));
+            for group in 2..10 {
+                let changed = (group * 4..group * 4 + 4)
+                    .filter(|&index| guise_of(index, turn, 4) != 0)
+                    .count();
+                assert_eq!(changed, 1);
+            }
+        }
+    }
+
+    #[test]
     fn without_a_team_every_known_gateway_has_every_port_before_optional_cdn_expansion() {
-        let gateways: Vec<IpAddr> = MASQUE_GATEWAYS_V4
+        let gateways: HashSet<IpAddr> = MASQUE_GATEWAYS_V4
             .iter()
+            .chain(MASQUE_VERIFIED_GATEWAYS)
             .map(|gateway| gateway.parse().expect("an address"))
             .collect();
         let (first, others) = MASQUE_PORTS.split_first().expect("a port");
@@ -1626,7 +1711,16 @@ mod tests {
             ScanMode::Ironclad,
         ] {
             let v4 = build_candidates(&mode.strategy(), MASQUE_PORTS, IpScan::V4, false);
-            assert_eq!(v4.first(), expected.first(), "{}", mode.label());
+            let first_verified = "162.159.198.2".parse().unwrap();
+            assert_eq!(
+                v4.first(),
+                Some(&(first_verified, *first)),
+                "{}",
+                mode.label()
+            );
+            assert!(MASQUE_PORTS
+                .iter()
+                .all(|&port| v4[..MASQUE_PORTS.len()].contains(&(first_verified, port))));
             assert!(
                 expected.iter().all(|peer| v4.contains(peer)),
                 "{}",

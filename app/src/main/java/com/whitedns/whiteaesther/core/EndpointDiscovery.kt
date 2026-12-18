@@ -93,6 +93,9 @@ class EndpointDiscovery(
         remembered: List<EndpointScanResult> = emptyList(),
         budgetMillis: Long? = null,
         targetVerified: Int = 3,
+        automaticSni: Boolean = false,
+        nextSni: String? = null,
+        fixedTransport: Boolean = false,
         onUpdate: (DiscoveryUpdate) -> Unit,
     ): DiscoveryUpdate {
         val started = nowMillis()
@@ -101,7 +104,15 @@ class EndpointDiscovery(
             ScanStrategy.THOROUGH -> 360_000L
             else -> 210_000L
         }
+        val profiles = profiles(settings, first, automaticSni, nextSni)
+            .filter { !fixedTransport || it.transport == first }
+        val handoff = settings.tlsOptions.masqueHandshakeVia.isNotBlank()
+        val sniPool = settings.tlsOptions.masqueSni.isBlank() && profiles.any { it.tlsOptions.masqueSni.isNotBlank() }
+        val quickScanBudget = if (handoff) 30_000L else if (sniPool) 8_000L else 18_000L
         val confirmationBudget = if (settings.scanStrategy == ScanStrategy.TURBO) 10_000L else 25_000L
+        val quickConfirmationBudget = if (sniPool && !handoff) 5_000L else confirmationBudget
+        val requiredChecks = if (sniPool || handoff) 1 else 2
+        val candidatesPerPass = if (sniPool) 1 else 2
         val candidates = linkedMapOf<Pair<String, EndpointProbeProfile?>, EndpointScanResult>()
         val diagnostics = mutableListOf<String>()
         var state = DiscoveryUpdate()
@@ -122,13 +133,15 @@ class EndpointDiscovery(
             if (old == null || result.attemptedChecks >= old.attemptedChecks) candidates[key] = result
         }
         fun failure(profile: EndpointProbeProfile, message: String?) {
-            diagnostics += "${profile.transport.wireName}: ${message ?: "probe failed"}"
+            val sni = profile.tlsOptions.masqueSni.takeIf { it.isNotBlank() }?.let { " SNI $it" }.orEmpty()
+            diagnostics += "${profile.transport.wireName}$sni: ${message ?: "probe failed"}"
         }
-        suspend fun confirm(candidate: EndpointScanResult): EndpointScanResult {
+        fun reachedTarget() = candidates.values.count { it.successfulChecks >= requiredChecks } >= targetVerified
+        suspend fun confirm(candidate: EndpointScanResult, perCheckMillis: Long): EndpointScanResult {
             val profile = candidate.profile ?: return candidate
             val samples = mutableListOf<Long>()
             var attempted = 0
-            repeat(2) {
+            repeat(requiredChecks) {
                 if (!canContinue()) return@repeat
                 publish(state.copy(stage = DiscoveryStage.CONFIRMING, profile = profile))
                 attempted++
@@ -137,7 +150,7 @@ class EndpointDiscovery(
                     endpointMode = EndpointMode.CUSTOM_ONLY,
                     scanStrategy = ScanStrategy.IRONCLAD,
                 )
-                backend.confirm(config, minOf(confirmationBudget, budget - (nowMillis() - started))).fold(
+                backend.confirm(config, minOf(perCheckMillis, budget - (nowMillis() - started))).fold(
                     onSuccess = { samples += it.rttMillis },
                     onFailure = {
                         if (it is CancellationException) throw it
@@ -160,13 +173,12 @@ class EndpointDiscovery(
             ).also { merge(it); publish() }
         }
 
-        val profiles = profiles(settings, first)
         // Cached addresses are hints, never results until checked on this network.
         for (hint in remembered.filter { it.profile in profiles }.take(3)) {
-            if (candidates.values.count { it.successfulChecks == 2 } >= targetVerified) break
+            if (reachedTarget()) break
             if (!canContinue()) break
             publish(state.copy(stage = DiscoveryStage.REMEMBERED, profile = hint.profile))
-            val tested = confirm(hint.copy(successfulChecks = 0, attemptedChecks = 0))
+            val tested = confirm(hint.copy(successfulChecks = 0, attemptedChecks = 0), quickConfirmationBudget)
             if (tested.successfulChecks == 0) {
                 candidates.remove(tested.peer to tested.profile)
                 publish()
@@ -174,10 +186,10 @@ class EndpointDiscovery(
         }
 
         var pass = 0
-        // Probe both framings before spending the budget expanding one pool.
+        // Check the initial recipes before expanding the address search.
         for (profile in profiles) {
             if (!canContinue()) break
-            if (candidates.values.count { it.successfulChecks == 2 } >= targetVerified) break
+            if (reachedTarget()) break
             pass++
             publish(state.copy(stage = DiscoveryStage.SEARCHING, profile = profile, pass = pass, completed = 0, total = 0))
             val config = profile.applyTo(settings).copy(
@@ -185,7 +197,7 @@ class EndpointDiscovery(
                 scanStrategy = if (settings.scanStrategy == ScanStrategy.IRONCLAD) ScanStrategy.BALANCED else settings.scanStrategy,
             )
             val remaining = budget - (nowMillis() - started)
-            val result = backend.scan(config, minOf(18_000L, remaining)) { progress ->
+            val result = backend.scan(config, minOf(quickScanBudget, remaining)) { progress ->
                 progress.results.forEach { merge(it.copy(profile = profile)) }
                 if (networkUnchanged()) {
                     publish(state.copy(completed = progress.completed, total = progress.total, failureSummary = progress.failures))
@@ -203,15 +215,15 @@ class EndpointDiscovery(
             )
             publish()
             // Bound expensive confirmation; a large pool cannot consume every pass.
-            for (candidate in rank(candidates.values.filter { it.profile == profile && it.attemptedChecks == 0 }).take(2)) {
-                if (candidates.values.count { it.successfulChecks == 2 } >= targetVerified) break
-                if (canContinue()) confirm(candidate)
+            for (candidate in rank(candidates.values.filter { it.profile == profile && it.attemptedChecks == 0 }).take(candidatesPerPass)) {
+                if (reachedTarget()) break
+                if (canContinue()) confirm(candidate, quickConfirmationBudget)
             }
         }
 
         // Only deepen when the quick/tactic passes did not carry real traffic.
         if (canContinue() && candidates.values.none { it.successfulChecks > 0 }) {
-            for (profile in profiles.take(2)) {
+            for (profile in profiles.take(if (sniPool) 4 else 2)) {
                 if (!canContinue()) break
                 pass++
                 publish(state.copy(stage = DiscoveryStage.SEARCHING, profile = profile, pass = pass, completed = 0, total = 0))
@@ -235,8 +247,8 @@ class EndpointDiscovery(
                     },
                 )
                 for (candidate in rank(candidates.values.filter { it.profile == profile && it.successfulChecks == 0 }).take(3)) {
-                    if (candidates.values.count { it.successfulChecks == 2 } >= targetVerified) break
-                    if (canContinue()) confirm(candidate)
+                    if (reachedTarget()) break
+                    if (canContinue()) confirm(candidate, confirmationBudget)
                 }
                 if (candidates.values.any { it.successfulChecks > 0 }) break
             }
@@ -251,19 +263,48 @@ class EndpointDiscovery(
     }
 
     companion object {
-        fun profiles(settings: AppSettings, first: TunnelProtocol): List<EndpointProbeProfile> {
+        fun profiles(
+            settings: AppSettings,
+            first: TunnelProtocol,
+            automaticSni: Boolean = false,
+            nextSni: String? = null,
+        ): List<EndpointProbeProfile> {
             val base = EndpointProbeProfile.from(settings)
+            val handoff = base.tlsOptions.masqueHandshakeVia.isNotBlank()
             val protocol = if (settings.transport.isAutomatic) first else settings.transport
             val primary = base.copy(transport = protocol)
             if (protocol !in listOf(TunnelProtocol.H2, TunnelProtocol.H3)) return listOf(primary)
             val sibling = primary.copy(transport = if (protocol == TunnelProtocol.H2) TunnelProtocol.H3 else TunnelProtocol.H2)
             val h2 = primary.copy(transport = TunnelProtocol.H2)
-            return listOf(
-                primary, sibling,
+            val h3 = primary.copy(transport = TunnelProtocol.H3)
+            val customNames = base.tlsOptions.masqueSniCandidates()
+            val fallbacks = if (automaticSni && base.tlsOptions.masqueSni.isBlank() &&
+                (base.addresses != AddressFamily.V6 || customNames.isNotEmpty())
+            ) {
+                val names = customNames.ifEmpty {
+                    listOf("chatgpt.com", "speed.cloudflare.com", "cdnjs.cloudflare.com", "imagedelivery.net",
+                        "static.cloudflareinsights.com", "developers.cloudflare.com", "blog.cloudflare.com", "dash.cloudflare.com")
+                }
+                val start = names.indexOf(nextSni).coerceAtLeast(0)
+                val transports = when {
+                    handoff -> listOf(h3)
+                    protocol == TunnelProtocol.H3 -> listOf(h3, h2)
+                    else -> listOf(h2, h3)
+                }
+                (names.drop(start) + names.take(start)).flatMap { sni ->
+                    transports.map { profile -> profile.copy(tlsOptions = profile.tlsOptions.copy(masqueSni = sni)) }
+                }
+            } else emptyList()
+            val plain = if (protocol == TunnelProtocol.H2) {
+                val early = fallbacks.filter { it.transport == TunnelProtocol.H2 }.take(2)
+                listOf(primary) + early + sibling + (fallbacks - early.toSet())
+            } else listOf(primary, sibling) + fallbacks
+            val profiles = (plain + listOf(
                 h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.RECORDS),
                 h2.copy(encryptedHello = true),
                 primary.copy(transport = TunnelProtocol.H3, encryptedHello = true),
-            ).distinct()
+            )).distinct()
+            return if (handoff && protocol == TunnelProtocol.H3) profiles.filter { it.transport == TunnelProtocol.H3 } else profiles
         }
 
         fun rank(results: Collection<EndpointScanResult>): List<EndpointScanResult> = results.sortedWith(

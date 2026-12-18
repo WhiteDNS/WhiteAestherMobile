@@ -104,33 +104,97 @@ fn inner_peers(identity: &account::Identity) -> Vec<SocketAddr> {
     peers
 }
 
+fn inner_routes(
+    peers: Vec<SocketAddr>,
+    prefixes: &[nat64::Prefix],
+    allow_untranslated: bool,
+) -> Vec<(SocketAddr, Option<nat64::Prefix>)> {
+    let mut routes = Vec::new();
+    if let Some(SocketAddr::V4(peer)) = peers.iter().find(|peer| peer.is_ipv4()) {
+        routes.extend(prefixes.iter().map(|prefix| {
+            let translated = SocketAddr::new(prefix.embed(*peer.ip()).into(), peer.port());
+            (translated, Some(*prefix))
+        }));
+    }
+    if allow_untranslated {
+        routes.extend(peers.into_iter().map(|peer| (peer, None)));
+    }
+    routes
+}
+
+async fn available_nat64(
+    stack: &netstack::StackHandle,
+    secondary: &account::Identity,
+    setting: &nat64::Setting,
+) -> Vec<nat64::Prefix> {
+    let prefixes = nat64::prefixes(
+        setting,
+        exitloc::Policy::from_env().as_ref(),
+        &secondary.device_id,
+    );
+    if *setting != nat64::Setting::Auto {
+        return prefixes;
+    }
+    let checks = prefixes.iter().map(|prefix| async move {
+        let probe = SocketAddr::new(prefix.embed(Ipv4Addr::new(1, 1, 1, 1)).into(), 443);
+        matches!(
+            tokio::time::timeout(Duration::from_secs(4), stack.open_tcp(probe)).await,
+            Ok(Ok(_))
+        )
+    });
+    let answers = futures::future::join_all(checks).await;
+    prefixes
+        .into_iter()
+        .zip(answers)
+        .filter_map(|(prefix, reachable)| reachable.then_some(prefix))
+        .collect()
+}
+
 pub(super) async fn run(
     config: &EmbeddedConfig,
     primary: &account::Identity,
     peer: SocketAddr,
     endpoint: EmbeddedEndpoint,
-    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    ready: Option<tokio::sync::oneshot::Sender<bool>>,
 ) -> Result<()> {
+    let nat64_setting = nat64::setting()?;
     let mut outer = outer(primary, peer).await?;
     let _control = hold_tunnel_control(&outer._ctrl);
     let secondary = inner_identity(config, &outer.stack).await?;
+    let prefixes = available_nat64(&outer.stack, &secondary, &nat64_setting).await;
+    let allow_untranslated = !matches!(nat64_setting, nat64::Setting::Prefixes(_));
     let mut selected = None;
     let mut last = AetherError::NoCleanEndpoint;
-    for remote in inner_peers(&secondary) {
-        let (forwarder, guard) = spawn_udp_forwarder(&outer.stack, remote).await?;
-        log::info!("[*] validating inner WARP {remote} through MASQUE {peer}");
-        match tokio::time::timeout(
-            Duration::from_secs(8),
-            establish_wg_channels(&secondary, forwarder, false, 25, "inner WARP"),
-        )
-        .await
-        {
-            Ok(Ok(inner)) => {
-                selected = Some((inner, guard));
-                break;
+    'routes: for (remote, prefix) in
+        inner_routes(inner_peers(&secondary), &prefixes, allow_untranslated)
+    {
+        let (forwarder, guard) = match spawn_udp_forwarder(&outer.stack, remote).await {
+            Ok(forwarder) => forwarder,
+            Err(error) => {
+                last = error;
+                continue;
             }
-            Ok(Err(error)) => last = error,
-            Err(_) => last = AetherError::Other("inner WARP validation timed out".into()),
+        };
+        log::info!("[*] validating inner WARP {remote} through MASQUE {peer}");
+        let attempts = if prefix.is_some() { 1 } else { 2 };
+        for _ in 0..attempts {
+            match tokio::time::timeout(
+                Duration::from_secs(8),
+                establish_wg_channels(&secondary, forwarder, false, 25, "inner WARP"),
+            )
+            .await
+            {
+                Ok(Ok(inner)) => {
+                    if let Some(prefix) = prefix {
+                        nat64::remember(&prefix);
+                        log::info!("[+] inner WARP uses NAT64 {prefix}");
+                    }
+                    selected = Some((inner, guard));
+                    break 'routes;
+                }
+                Ok(Err(error)) => last = error,
+                Err(_) => last = AetherError::Other("inner WARP validation timed out".into()),
+            }
         }
     }
     let (inner, _forwarder_guard) = selected.ok_or(last)?;
@@ -172,7 +236,7 @@ pub(super) async fn run(
     };
     tasks.push(endpoint_task.abort_handle());
     if let Some(ready) = ready {
-        let _ = ready.send(());
+        let _ = ready.send(false);
     }
     log::info!("[+] WARP WireGuard over MASQUE validated and ready");
     tokio::select! {
@@ -185,6 +249,18 @@ pub(super) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_named_nat64_does_not_include_untranslated_routes() {
+        let peer = "192.0.2.33:2408".parse().unwrap();
+        let setting = nat64::parse("64:ff9b::/96").unwrap();
+        let prefixes = nat64::prefixes(&setting, None, "");
+        let routes = inner_routes(vec![peer], &prefixes, false);
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].0, "[64:ff9b::c000:221]:2408".parse().unwrap());
+        assert_eq!(routes[0].1, Some(prefixes[0]));
+        assert_eq!(inner_routes(vec![peer], &[], true), vec![(peer, None)]);
+    }
 
     #[test]
     fn inner_candidates_use_warp_ports_and_prioritize_the_assigned_edge() {

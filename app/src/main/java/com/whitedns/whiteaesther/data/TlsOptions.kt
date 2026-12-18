@@ -11,6 +11,13 @@ enum class TlsFragmentMode(val wireName: String, val label: Int) {
     CUSTOM("custom", R.string.tls_custom),
 }
 
+enum class MasqueOpener(val wireName: String, val label: Int) {
+    AUTOMATIC("auto", R.string.protocol_automatic),
+    STUN("stun", R.string.masque_opener_stun),
+    QUIC_V2("quic-v2", R.string.masque_opener_quic_v2),
+    OFF("off", R.string.masque_opener_off),
+}
+
 /** Manual overrides use the same options as the engine's built-in recovery profiles. */
 data class TlsOptions(
     val fragmentMode: TlsFragmentMode = TlsFragmentMode.AUTOMATIC,
@@ -25,6 +32,11 @@ data class TlsOptions(
     val disableGrease: Boolean = false,
     val enrollAddress: String = "",
     val masqueSni: String = "",
+    val masqueSniPool: String = "",
+    val masqueOpener: MasqueOpener = MasqueOpener.AUTOMATIC,
+    val masqueNat64: String = "",
+    val masqueWomHttp3: Boolean = false,
+    val masqueHandshakeVia: String = "",
     val apiHost: String = "",
     val apiSni: String = "",
     val tls13Ciphers: String = "",
@@ -42,6 +54,9 @@ data class TlsOptions(
     val disableExtensionPermutation: Boolean = false,
 
 ) {
+    fun masqueSniCandidates(): List<String> = masqueSniPool.split(Regex("[\\s,،]+"))
+        .filter { it.isNotEmpty() }.map { it.removeSuffix(".").lowercase() }.distinct()
+
     fun validationError(fragmentEnabled: Boolean, echEnabled: Boolean): Int? = when {
         fragmentEnabled && fragmentMode == TlsFragmentMode.CUSTOM &&
             !validRange(fragmentSize, 1, 16384) -> R.string.tls_fragment_size_error
@@ -50,6 +65,11 @@ data class TlsOptions(
         echEnabled && customEch && !validEchConfigList(echConfigList) -> R.string.tls_ech_config_error
         echEnabled && echDomain.isNotBlank() && !validDomain(echDomain.trim()) -> R.string.tls_ech_domain_error
         echEnabled && echDns.isNotBlank() && !validResolver(echDns.trim()) -> R.string.tls_ech_dns_error
+        masqueSniPool.length > 16_384 || masqueSniPool.any { it.isISOControl() && it !in "\r\n\t" } ||
+            masqueSniCandidates().let { names -> names.size > 64 || names.any { !validSniCandidate(it) } } -> R.string.masque_sni_pool_error
+        masqueNat64.length > 4096 || masqueNat64.any(Char::isISOControl) -> R.string.masque_nat64_error
+        masqueHandshakeVia.length > 4096 || masqueHandshakeVia.any(Char::isISOControl) ||
+            (masqueHandshakeVia.isNotBlank() && !masqueHandshakeVia.contains("://")) -> R.string.masque_handshake_via_error
         listOf(masqueSni, apiHost, apiSni).any { it.isNotBlank() &&
             (!validDomain(it.trim()) || it.trim().trimEnd('.').matches(Regex("[0-9.]+"))) } -> R.string.tls_options_error
         listOf(tlsCiphers, enrollAddress, masqueSni, apiHost, apiSni, tls13Ciphers, tlsKeyShares, tlsSigalgs, tlsCertCompression, tlsAlps, tlsTrustAnchors, tlsServerPadding).any { it.length > 4096 || it.any(Char::isISOControl) } -> R.string.tls_options_error
@@ -73,6 +93,11 @@ data class TlsOptions(
         json.put("disableGrease", disableGrease)
         json.put("enrollAddress", enrollAddress.trim())
         json.put("masqueSni", masqueSni.trim())
+        json.put("masqueSniPool", masqueSniPool)
+        json.put("masqueOpener", masqueOpener.wireName)
+        json.put("masqueNat64", masqueNat64.trim())
+        json.put("masqueWomHttp3", masqueWomHttp3)
+        json.put("masqueHandshakeVia", masqueHandshakeVia.trim())
         json.put("apiHost", apiHost.trim())
         json.put("apiSni", apiSni.trim())
         json.put("tls13Ciphers", tls13Ciphers.trim())
@@ -114,6 +139,11 @@ data class TlsOptions(
         .put("disableSct", disableSct)
         .put("disableSessionTicket", disableSessionTicket)
         .put("disableExtensionPermutation", disableExtensionPermutation)
+        .apply { if (masqueSniPool.isNotBlank()) put("masqueSniPool", masqueSniPool) }
+        .apply { if (masqueOpener != MasqueOpener.AUTOMATIC) put("masqueOpener", masqueOpener.wireName) }
+        .apply { if (masqueNat64.isNotBlank()) put("masqueNat64", masqueNat64.trim()) }
+        .apply { if (masqueWomHttp3) put("masqueWomHttp3", true) }
+        .apply { if (masqueHandshakeVia.isNotBlank()) put("masqueHandshakeVia", masqueHandshakeVia.trim()) }
         .toString()
 
     companion object {
@@ -132,6 +162,12 @@ data class TlsOptions(
                 disableGrease = json.optBoolean("disableGrease", false),
                 enrollAddress = json.optString("enrollAddress"),
                 masqueSni = json.optString("masqueSni"),
+                masqueSniPool = json.optString("masqueSniPool"),
+                masqueOpener = MasqueOpener.entries.firstOrNull { it.wireName == json.optString("masqueOpener") }
+                    ?: MasqueOpener.AUTOMATIC,
+                masqueNat64 = json.optString("masqueNat64"),
+                masqueWomHttp3 = json.optBoolean("masqueWomHttp3"),
+                masqueHandshakeVia = json.optString("masqueHandshakeVia"),
                 apiHost = json.optString("apiHost"),
                 apiSni = json.optString("apiSni"),
                 tls13Ciphers = json.optString("tls13Ciphers"),
@@ -164,6 +200,9 @@ data class TlsOptions(
                 label.length in 1..63 && label.all { it.isLetterOrDigit() && it.code < 128 || it == '-' || it == '_' }
             }
         }
+
+        private fun validSniCandidate(name: String) = name.isNotEmpty() && !name.endsWith('.') &&
+            name.any { it in 'a'..'z' } && validDomain(name)
 
         private fun validResolver(raw: String): Boolean = runCatching {
             val uri = java.net.URI(raw.substringBefore('@'))

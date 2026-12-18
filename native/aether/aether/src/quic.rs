@@ -35,7 +35,7 @@ fn net_queue() -> usize {
     crate::sysprofile::channel_capacity()
 }
 
-async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
+pub(crate) async fn bind_udp_fast(bind_addr: SocketAddr) -> Result<UdpSocket> {
     use socket2::{Domain, Socket, Type};
     let domain = if bind_addr.is_ipv4() {
         Domain::IPV4
@@ -157,7 +157,7 @@ impl Internals {
 
 type NetPacket = (SocketAddr, SocketAddr, Vec<u8>);
 
-fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
+pub(crate) fn bind_addr_for(peer: &SocketAddr) -> SocketAddr {
     if peer.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
@@ -192,7 +192,7 @@ fn connect(
 }
 
 const QUIC_V2_VERSION: u32 = 0x6b33_43cf;
-const QUIC_V2_BAIT_WAIT: Duration = Duration::from_millis(600);
+pub(crate) const QUIC_V2_BAIT_WAIT: Duration = Duration::from_millis(600);
 const QUIC_V2_BAIT_LEN: usize = 1200;
 
 pub(crate) fn quic_v2_bait_enabled() -> bool {
@@ -231,7 +231,12 @@ fn build_version_bait() -> Vec<u8> {
     pkt
 }
 
-async fn send_version_bait(sock: &UdpSocket, target: SocketAddr, wait: Duration, tries: usize) {
+pub(crate) async fn send_version_bait(
+    sock: &UdpSocket,
+    target: SocketAddr,
+    wait: Duration,
+    tries: usize,
+) {
     let bait = build_version_bait();
     let connected = sock.peer_addr().is_ok();
     let mut buf = [0u8; 2048];
@@ -320,7 +325,7 @@ pub async fn run(
     cfg: TunnelConfig,
     mut internals: Internals,
     addr_tx: Option<mpsc::Sender<AssignedAddr>>,
-    ready_tx: Option<oneshot::Sender<()>>,
+    ready_tx: Option<oneshot::Sender<bool>>,
 ) -> Result<()> {
     let peer = cfg.peer;
     let quiet = cfg.quiet;
@@ -328,6 +333,7 @@ pub async fn run(
     let probe_packet = masque::build_dns_probe_packet(cfg.local_ipv4);
     let mut ready_tx = ready_tx;
     let mut ready_fired = false;
+    let mut post_quantum = false;
     let mut validate_deadline: Option<Instant> = None;
     let mut validate_successes: u32 = 0;
 
@@ -336,10 +342,15 @@ pub async fn run(
     let local = init_sock.local_addr()?;
     let init_sock = Arc::new(init_sock);
 
-    if cfg.version_bait && quic_v2_bait_enabled() {
+    let opener = if cfg.version_bait {
         let target = crate::upstream::relay_target(local, peer);
-        send_version_bait(&init_sock, target, QUIC_V2_BAIT_WAIT, 2).await;
-    }
+        let opener = crate::opener::Opener::current()?;
+        opener.send(&init_sock, target, QUIC_V2_BAIT_WAIT, 2).await;
+        opener
+    } else {
+        crate::opener::Opener::NONE
+    };
+    let mut opened_path = crate::opener::KeptOpen::new(opener);
 
     let (net_tx, mut net_rx) = mpsc::channel::<NetPacket>(net_queue());
 
@@ -377,7 +388,7 @@ pub async fn run(
         noize::pre_handshake(sock.as_ref(), peer, &cfg.noize).await;
     }
 
-    flush(&mut conn, &sockets, datagram).await?;
+    flush(&mut conn, &sockets, datagram, &mut opened_path).await?;
 
     let mut out_buf = vec![0u8; 65535];
     let mut keepalive_interval = tokio::time::interval(Duration::from_secs(20));
@@ -491,10 +502,12 @@ pub async fn run(
                 return Err(AetherError::Ech("the handshake went without ECH".into()));
             }
             established_ever = true;
+            post_quantum = tls::negotiated_post_quantum(conn.as_mut());
+            let key_group = tls::negotiated_group(conn.as_mut());
             log_or_debug(
                 quiet,
                 format!(
-                    "quic handshake established; alpn={}",
+                    "quic handshake established; alpn={}; key group={key_group}",
                     String::from_utf8_lossy(conn.application_proto())
                 ),
             );
@@ -514,7 +527,7 @@ pub async fn run(
             } else if !ready_fired {
                 ready_fired = true;
                 if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
+                    let _ = tx.send(post_quantum);
                 }
             }
         }
@@ -536,7 +549,7 @@ pub async fn run(
                 ready_fired = true;
                 validate_deadline = None;
                 if let Some(tx) = ready_tx.take() {
-                    let _ = tx.send(());
+                    let _ = tx.send(post_quantum);
                 }
                 log_or_debug(
                     quiet,
@@ -546,7 +559,7 @@ pub async fn run(
             }
         }
 
-        flush(&mut conn, &sockets, datagram).await?;
+        flush(&mut conn, &sockets, datagram, &mut opened_path).await?;
 
         // A handshake turned down for its ECH key is made again at once: the alert that
         // says so is final as soon as it is sent, and the connection need not drain first.
@@ -571,7 +584,7 @@ pub async fn run(
                 h3_conn = None;
                 req_stream = None;
                 capsules = CapsuleParser::new();
-                flush(&mut conn, &sockets, datagram).await?;
+                flush(&mut conn, &sockets, datagram, &mut opened_path).await?;
                 continue;
             }
         }
@@ -619,14 +632,14 @@ pub async fn run(
     }
 }
 
-async fn sleep_opt(timeout: Option<Duration>) {
+pub(crate) async fn sleep_opt(timeout: Option<Duration>) {
     match timeout {
         Some(d) => tokio::time::sleep(d).await,
         None => std::future::pending::<()>().await,
     }
 }
 
-fn log_or_debug(quiet: bool, msg: String) {
+pub(crate) fn log_or_debug(quiet: bool, msg: String) {
     if quiet {
         log::debug!("{msg}");
     } else {
@@ -693,9 +706,12 @@ fn poll_h3(
     Ok(())
 }
 
-fn drain_capsules(capsules: &mut CapsuleParser, addr_tx: &Option<mpsc::Sender<AssignedAddr>>) {
+pub(crate) fn drain_capsules(
+    capsules: &mut CapsuleParser,
+    addr_tx: &Option<mpsc::Sender<AssignedAddr>>,
+) {
     loop {
-        match capsules.next() {
+        match capsules.next_capsule() {
             Ok(Some(masque::Capsule::AddressAssign(addrs))) => {
                 for a in addrs {
                     if let Some(ip) = bytes_to_ip(a.ip_version, &a.address) {
@@ -776,6 +792,7 @@ async fn flush(
     conn: &mut quiche::Connection,
     sockets: &HashMap<SocketAddr, Arc<UdpSocket>>,
     datagram: usize,
+    opened_path: &mut crate::opener::KeptOpen,
 ) -> Result<()> {
     let mut out = vec![0u8; datagram];
 
@@ -784,9 +801,11 @@ async fn flush(
             Ok((write, send_info)) => {
                 if let Some(sock) = sockets.get(&send_info.from) {
                     let to = crate::upstream::relay_target(send_info.from, send_info.to);
+                    opened_path.before_packet(sock, to).await;
                     sock.send_to(&out[..write], to).await?;
                 } else if let Some((local, sock)) = sockets.iter().next() {
                     let to = crate::upstream::relay_target(*local, send_info.to);
+                    opened_path.before_packet(sock, to).await;
                     sock.send_to(&out[..write], to).await?;
                 }
             }
@@ -918,7 +937,7 @@ pub fn default_sni() -> &'static str {
 /// that of --masque-sni (AETHER_MASQUE_SNI), see `masque_sni_of`. Only the TLS name changes;
 /// the HTTP host, the :authority of the CONNECT request, stays `default_authority`.
 pub fn masque_sni() -> Result<String> {
-    masque_sni_of(&std::env::var("AETHER_MASQUE_SNI").unwrap_or_default())
+    crate::sni::current()
 }
 
 /// The server name `value`, given to --masque-sni, makes the MASQUE handshakes send: none
@@ -954,6 +973,9 @@ pub struct VerifyParams {
 }
 
 pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
+    if crate::handoff::enabled() {
+        return crate::handoff::verify(p).await;
+    }
     let bind: SocketAddr = if p.peer.is_ipv4() {
         "0.0.0.0:0".parse().unwrap()
     } else {
@@ -962,8 +984,8 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let sock = bind_udp_fast(bind).await?;
     let _detour = crate::upstream::attach_detour(&sock, p.peer).await?;
     let local = sock.local_addr()?;
-    sock.connect(crate::upstream::relay_target(local, p.peer))
-        .await?;
+    let target = crate::upstream::relay_target(local, p.peer);
+    sock.connect(target).await?;
 
     let mut config = tls::build_config(&TlsParams {
         cert_pem: &p.cert_pem,
@@ -996,9 +1018,9 @@ pub async fn verify_masque(p: &VerifyParams) -> Result<Duration> {
     let start = Instant::now();
     let deadline = start + p.timeout;
 
-    if quic_v2_bait_enabled() {
-        send_version_bait(&sock, p.peer, Duration::from_millis(500), 1).await;
-    }
+    crate::opener::Opener::current()?
+        .send(&sock, target, Duration::from_millis(500), 1)
+        .await;
 
     noize::pre_handshake(&sock, p.peer, &p.noize).await;
 
