@@ -700,10 +700,10 @@ impl log::Log for TeeLogger {
     }
 
     fn log(&self, record: &log::Record<'_>) {
-        self.0.log(record);
         if !self.0.enabled(record.metadata()) {
             return;
         }
+        self.0.log(record);
         let line = format!("{}: {}", record.target(), record.args());
         let mut buffer = ENGINE_LOG.lock();
         if buffer.len() >= MAX_ENGINE_LOG {
@@ -848,7 +848,8 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
         let Ok(value) = env.new_string(line) else {
             continue;
         };
-        let _ = env.set_object_array_element(&array, index as i32, value);
+        let _ = env.set_object_array_element(&array, index as i32, &value);
+        let _ = env.delete_local_ref(value);
     }
     array.into_raw()
 }
@@ -887,7 +888,11 @@ fn error_response(error: impl std::fmt::Display) -> String {
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get().clamp(2, 4))
+        .unwrap_or(2);
     tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
         .enable_all()
         .thread_name("whiteaesther-core")
         .thread_stack_size(CORE_STACK_BYTES)
@@ -1199,15 +1204,19 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     .unwrap_or(std::ptr::null_mut())
 }
 
+/* wa-patch:jni-catch-unwind */
 #[no_mangle]
 pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_nativeScanProgress(
     env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jstring {
-    let (scan_id, progress) = SCAN_PROGRESS.lock().clone();
-    let mut value = serde_json::to_value(&progress).unwrap_or_else(|_| json!({}));
-    value["scanId"] = json!(scan_id);
-    java_string(env, &value.to_string())
+    catch_unwind(AssertUnwindSafe(|| {
+        let (scan_id, progress) = SCAN_PROGRESS.lock().clone();
+        let mut value = serde_json::to_value(&progress).unwrap_or_else(|_| json!({}));
+        value["scanId"] = json!(scan_id);
+        java_string(env, &value.to_string())
+    }))
+    .unwrap_or(std::ptr::null_mut())
 }
 
 #[no_mangle]
@@ -1215,12 +1224,15 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jboolean {
-    if SCAN_RUNNING.load(Ordering::SeqCst) {
-        SCAN_CANCELLED.store(true, Ordering::SeqCst);
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if SCAN_RUNNING.load(Ordering::SeqCst) {
+            SCAN_CANCELLED.store(true, Ordering::SeqCst);
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
 }
 
 /// Ends a preparation that is still running, and says whether there was one.
@@ -1239,11 +1251,14 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jboolean {
-    if aether::migrate_running_tunnel() {
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if aether::migrate_running_tunnel() {
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
 }
 
 #[no_mangle]
@@ -1251,12 +1266,15 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jboolean {
-    if PREPARE_RUNNING.load(Ordering::SeqCst) {
-        PREPARE_CANCELLED.store(true, Ordering::SeqCst);
-        JNI_TRUE
-    } else {
-        JNI_FALSE
-    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if PREPARE_RUNNING.load(Ordering::SeqCst) {
+            PREPARE_CANCELLED.store(true, Ordering::SeqCst);
+            JNI_TRUE
+        } else {
+            JNI_FALSE
+        }
+    }))
+    .unwrap_or(JNI_FALSE)
 }
 
 #[no_mangle]
@@ -1361,15 +1379,18 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     _env: JNIEnv<'_>,
     _class: JClass<'_>,
 ) -> jboolean {
-    RUN_CONTROL
-        .lock()
-        .stop
-        .take()
-        .map(|sender| {
-            let _ = sender.send(());
-            JNI_TRUE
-        })
-        .unwrap_or(JNI_FALSE)
+    catch_unwind(AssertUnwindSafe(|| {
+        RUN_CONTROL
+            .lock()
+            .stop
+            .take()
+            .map(|sender| {
+                let _ = sender.send(());
+                JNI_TRUE
+            })
+            .unwrap_or(JNI_FALSE)
+    }))
+    .unwrap_or(JNI_FALSE)
 }
 
 #[no_mangle]

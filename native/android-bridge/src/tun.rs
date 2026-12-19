@@ -119,13 +119,12 @@ mod platform {
     fn write_packet(tun: &mut File, packet: &[u8], cancelled: &AtomicBool) -> io::Result<()> {
         let mut offset = 0;
         while offset < packet.len() && !cancelled.load(Ordering::Relaxed) {
-            if !poll_fd(tun.as_raw_fd(), libc::POLLOUT, 250) {
-                continue;
-            }
             match tun.write(&packet[offset..]) {
                 Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
                 Ok(length) => offset += length,
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    let _ = poll_fd(tun.as_raw_fd(), libc::POLLOUT, 250);
+                }
                 Err(error) => return Err(error),
             }
         }

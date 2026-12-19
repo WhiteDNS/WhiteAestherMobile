@@ -569,7 +569,7 @@ impl ScanMode {
             },
             ScanMode::Verified => Strategy {
                 concurrency: 16,
-                per_probe_timeout: Duration::from_millis(5000),
+                per_probe_timeout: Duration::from_millis(3500), /* wa-patch:prober-timeouts */
                 overall_deadline: Duration::from_secs(60),
                 quiet_after_first: Duration::from_secs(8),
                 target_successes: 4,
@@ -579,7 +579,7 @@ impl ScanMode {
             },
             ScanMode::Ironclad => Strategy {
                 concurrency: 4,
-                per_probe_timeout: Duration::from_millis(15000),
+                per_probe_timeout: Duration::from_millis(8000), /* wa-patch:prober-timeouts */
                 overall_deadline: Duration::from_secs(180),
                 quiet_after_first: Duration::from_secs(15),
                 target_successes: 3,

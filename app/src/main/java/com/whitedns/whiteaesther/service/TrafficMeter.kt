@@ -89,8 +89,9 @@ object TrafficMeter {
 
         val now = System.nanoTime()
         val elapsedNanos = now - lastSampledAt
-        val perSecond = { delta: Long ->
-            if (elapsedNanos <= 0) 0L else delta * 1_000_000_000L / elapsedNanos
+        val perSecond = { delta: Long -> /* wa-patch:traffic-meter */
+            if (elapsedNanos <= 0 || delta <= 0) 0L
+            else (delta.toDouble() * 1_000_000_000.0 / elapsedNanos.toDouble()).toLong()
         }
 
         // Counters only climb, but a reset elsewhere would make a delta
@@ -164,13 +165,14 @@ object TrafficMeter {
     private fun readSent(): Long = TrafficStats.getUidTxBytes(Process.myUid())
 }
 
+private val BYTE_UNITS = arrayOf("KB", "MB", "GB", "TB")
+
 /** Formats a byte count the way a person reads one. */
 fun formatBytes(bytes: Long): String {
     if (bytes < 1024) return "$bytes B"
-    val units = listOf("KB", "MB", "GB", "TB")
     var value = bytes.toDouble() / 1024
     var unit = 0
-    while (value >= 1024 && unit < units.lastIndex) {
+    while (value >= 1024 && unit < BYTE_UNITS.lastIndex) {
         value /= 1024
         unit++
     }
@@ -184,8 +186,8 @@ fun formatBytes(bytes: Long): String {
     //
     // One decimal below ten, none above: "9.4 MB" is worth the character,
     // "946.2 MB" is not.
-    return if (value < 10) String.format(Locale.ROOT, "%.1f %s", value, units[unit])
-    else String.format(Locale.ROOT, "%.0f %s", value, units[unit])
+    return if (value < 10) String.format(Locale.ROOT, "%.1f %s", value, BYTE_UNITS[unit])
+    else String.format(Locale.ROOT, "%.0f %s", value, BYTE_UNITS[unit])
 }
 
 /** Formats a rate. Always per second, so the unit says so once. */

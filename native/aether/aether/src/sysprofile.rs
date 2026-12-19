@@ -165,7 +165,7 @@ fn build_tuning() -> Tuning {
     let (scan_concurrency_cap, udp_socket_buf, netstack_udp_buf, channel_capacity) = match tier {
         Tier::Low => (4usize, 256 * 1024, 32 * 1024, 128usize),
         Tier::Medium => (10usize, 2 * 1024 * 1024, 64 * 1024, 512usize),
-        Tier::High => (usize::MAX, 7 * 1024 * 1024, 128 * 1024, 1024usize),
+        Tier::High => (24usize, 4 * 1024 * 1024, 128 * 1024, 1024usize), /* wa-patch:mobile-tier-high */
     };
 
     // smoltcp advertises whatever room is left in a socket's receive buffer as
@@ -178,7 +178,7 @@ fn build_tuning() -> Tuning {
     let (netstack_tcp_rx_buf, netstack_tcp_tx_buf) = match tier {
         Tier::Low => (256 * 1024, 128 * 1024),
         Tier::Medium => (1024 * 1024, 256 * 1024),
-        Tier::High => (2 * 1024 * 1024, 512 * 1024),
+        Tier::High => (1024 * 1024, 256 * 1024), /* wa-patch:mobile-tier-high */
     };
 
     let netstack_tcp_rx_buf = buffer_override("AETHER_NETSTACK_TCP_RX", netstack_tcp_rx_buf);
@@ -192,7 +192,7 @@ fn build_tuning() -> Tuning {
     let (h2_stream_window, h2_connection_window) = match tier {
         Tier::Low => (2 * 1024 * 1024, 4 * 1024 * 1024),
         Tier::Medium => (8 * 1024 * 1024, 16 * 1024 * 1024),
-        Tier::High => (16 * 1024 * 1024, 32 * 1024 * 1024),
+        Tier::High => (8 * 1024 * 1024, 16 * 1024 * 1024), /* wa-patch:mobile-tier-high */
     };
 
     Tuning {

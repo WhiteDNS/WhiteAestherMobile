@@ -98,7 +98,7 @@ type CertDecompressFn =
     unsafe extern "C" fn(*mut c_void, *mut *mut c_void, usize, *const u8, usize) -> c_int;
 
 /// The groups of the fingerprint, in order, unless --tls-groups names others.
-const CHROME_GROUPS: &str = "P-256:X25519:P-384";
+const CHROME_GROUPS: &str = "X25519:P-256:P-384";
 
 const MASQUE_GROUPS: &str = "X25519MLKEM768:P256Kyber768Draft00:X25519:P-256:P-384";
 const MASQUE_PQ_GROUPS: &str = "X25519MLKEM768:P256Kyber768Draft00";
