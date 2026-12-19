@@ -89,6 +89,7 @@ import com.whitedns.whiteaesther.data.ScanStrategy
 import com.whitedns.whiteaesther.data.ThemeMode
 import com.whitedns.whiteaesther.data.TunnelProtocol
 import com.whitedns.whiteaesther.data.TlsFragmentMode
+import com.whitedns.whiteaesther.data.MasqueOpener
 import com.whitedns.whiteaesther.data.UpdateChecker
 import com.whitedns.whiteaesther.service.EngineStage
 import com.whitedns.whiteaesther.service.HopStatus
@@ -420,7 +421,7 @@ fun HomeScreen(
             onOpenAdvancedGroup = onOpenAdvancedGroup,
         )
 
-        val attention = homeAttention(settings, status)
+        val attention = homeAttention(settings.forConnection(), status)
         if (attention != null) {
             if (attention.proxyAddress != null) {
                 val context = androidx.compose.ui.platform.LocalContext.current
@@ -1861,6 +1862,30 @@ fun StealthScreen(
                     SettingsPlainField(settings.tlsOptions.masqueSni, "masque-sni-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSni = it)))
                     }
+                    Text(stringResource(R.string.masque_sni_pool), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueSniPool, "masque-sni-pool-field", singleLine = false) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSniPool = it)))
+                    }
+                    Note(stringResource(R.string.masque_sni_pool_help))
+                    Text(stringResource(R.string.masque_opener), style = AetherTheme.type.Small, color = colors.text2)
+                    MasqueOpener.entries.forEach { opener ->
+                        CheckRow(stringResource(opener.label), "", settings.tlsOptions.masqueOpener == opener) {
+                            onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueOpener = opener)))
+                        }
+                    }
+                    Text(stringResource(R.string.masque_nat64), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueNat64, "masque-nat64-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueNat64 = it)))
+                    }
+                    Note(stringResource(R.string.masque_nat64_help))
+                    Text(stringResource(R.string.masque_handshake_via), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueHandshakeVia, "masque-handshake-via-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueHandshakeVia = it)))
+                    }
+                    Note(stringResource(R.string.masque_handshake_via_help))
+                    CheckRow(stringResource(R.string.masque_wom_http3), "", settings.tlsOptions.masqueWomHttp3) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueWomHttp3 = !settings.tlsOptions.masqueWomHttp3)))
+                    }
                     Text(stringResource(R.string.warp_api_host), style = AetherTheme.type.Small, color = colors.text2)
                     SettingsPlainField(settings.tlsOptions.apiHost, "warp-api-host-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(apiHost = it)))
@@ -2018,6 +2043,7 @@ private fun LanCredentialField(
 private fun SettingsPlainField(
     value: String,
     tag: String,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     var text by rememberSaveable(tag) { mutableStateOf(value) }
@@ -2027,7 +2053,7 @@ private fun SettingsPlainField(
     LaunchedEffect(value, editing) {
         if (!editing) text = value
     }
-    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }) { entered ->
+    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }, singleLine = singleLine) { entered ->
         text = entered
         onValueChange(entered)
     }
@@ -2045,6 +2071,7 @@ internal fun PlainField(
     value: String,
     tag: String,
     modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -2058,7 +2085,9 @@ internal fun PlainField(
             .testTag(tag),
         interactionSource = interaction,
         textStyle = AetherTheme.type.Data.copy(color = colors.text),
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 3,
+        maxLines = if (singleLine) 1 else 8,
         shape = RoundedCornerShape(14.dp),
         colors = TextFieldDefaults.colors(
             focusedContainerColor = colors.ink1,
