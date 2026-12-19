@@ -421,7 +421,7 @@ fun HomeScreen(
             onOpenAdvancedGroup = onOpenAdvancedGroup,
         )
 
-        val attention = homeAttention(settings, status)
+        val attention = homeAttention(settings.forConnection(), status)
         if (attention != null) {
             if (attention.proxyAddress != null) {
                 val context = androidx.compose.ui.platform.LocalContext.current

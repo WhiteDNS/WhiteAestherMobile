@@ -326,6 +326,11 @@ class MainActivity : ComponentActivity() {
                     nativeVersion = com.whitedns.whiteaesther.core.NativeAetherBridge.versionOrNull(),
                     logEntries = EngineLog.entries.collectAsStateWithLifecycle().value,
                     onSettingsChange = viewModel::save,
+                    onManualMethod = viewModel::selectManualMethod,
+                    aetherProfiles = viewModel.aetherProfiles.collectAsStateWithLifecycle().value,
+                    onImportAetherProfiles = viewModel::importAetherProfiles,
+                    onSelectAetherProfile = viewModel::selectAetherProfile,
+                    onChangeAetherProfile = viewModel::changeAetherProfile,
                     onConnect = ::requestConnection,
                     onStop = { AetherVpnService.stop(this) },
                     onScanEndpoints = viewModel::scanEndpoints,
@@ -383,6 +388,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestConnection(settings: AppSettings) {
+        if (settings.aetherProfile != null) {
+            requestConfiguredConnection(settings.forConnection())
+            return
+        }
         if (!settings.automaticCarrier && settings.carrier == Carrier.WORKER) {
             val deployments = runCatching { WorkerDeployment.saved(this) }.getOrDefault(emptyList())
             val deployment = WorkerDeployment.pickReady(deployments, settings.worker?.key)
