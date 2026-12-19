@@ -105,8 +105,32 @@ pub async fn tcp_connect(address: SocketAddr) -> io::Result<TcpStream> {
     } else {
         TcpSocket::new_v6()?
     };
-    apply(SockRef::from(&socket))?;
-    socket.connect(address).await
+    let sock_ref = SockRef::from(&socket);
+    apply(sock_ref)?;
+    let _ = sock_ref.set_nodelay(true);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        // Fail blackholed TCP connections in ~20s instead of hanging for ~15m.
+        use std::os::fd::AsRawFd;
+        let timeout_ms: libc::c_uint = 20_000;
+        unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                (&timeout_ms as *const libc::c_uint).cast(),
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+    tokio::time::timeout(Duration::from_secs(10), socket.connect(address))
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("tcp connect to {address} timed out after 10s"),
+            )
+        })?
 }
 
 /// How long a connection attempt runs alone before the next address is tried beside it

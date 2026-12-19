@@ -44,8 +44,15 @@ internal class WorkerCarrierClient(
             val dialerPort = if (deployment.options.mode == WorkerMode.BROWSER) freePort() else 0
             val binary = File(context.applicationInfo.nativeLibraryDir, "libwhiteaesther_xray.so")
             check(binary.isFile && binary.canExecute()) { "The Worker engine is missing from this build" }
-            val directory = File(context.noBackupFilesDir, "worker-runtime").apply { mkdirs() }
-            val config = File.createTempFile("connection-", ".json", directory).also { configuration = it }
+            val directory = File(context.noBackupFilesDir, "worker-runtime").apply { mkdirs() } /* wa-patch:worker-hardening */
+            directory.listFiles { f -> f.name.startsWith("connection-") && f.name.endsWith(".json") }?.forEach { it.delete() }
+            val config = File.createTempFile("connection-", ".json", directory).also {
+                it.setReadable(false, false)
+                it.setWritable(false, false)
+                it.setReadable(true, true)
+                it.setWritable(true, true)
+                configuration = it
+            }
             val auth = SocksAuth.random().also { socksAuth = it }
             config.writeText(WorkerConfig.render(deployment, port, auth))
             val builder = ProcessBuilder(binary.absolutePath, "run", "-config", config.absolutePath).redirectErrorStream(true)
@@ -102,9 +109,11 @@ internal class WorkerCarrierClient(
         stopping = true
         val running = process
         process = null
-        runCatching {
+        runCatching { /* wa-patch:worker-graceful-stop */
             running?.destroy()
-            if (running?.isAlive == true) running.destroyForcibly()
+            if (running != null && !running.waitFor(250, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                running.destroyForcibly()
+            }
         }
         configuration?.delete()
         configuration = null
@@ -112,6 +121,8 @@ internal class WorkerCarrierClient(
             val view = browser
             browser = null
             runCatching { view?.stopLoading() }
+            runCatching { view?.onPause() }
+            runCatching { view?.pauseTimers() }
             runCatching { view?.destroy() }
         }
         mutableState.value = CarrierSnapshot()
@@ -125,6 +136,8 @@ internal class WorkerCarrierClient(
             settings.javaScriptEnabled = true
             settings.allowFileAccess = false
             settings.allowContentAccess = false
+            settings.setSupportMultipleWindows(false)
+            settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean = request.url.toString() != origin
             }

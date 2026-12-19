@@ -110,7 +110,8 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeChainBridge_nat
         let Ok(value) = env.new_string(event) else {
             continue;
         };
-        let _ = env.set_object_array_element(&array, index as i32, value);
+        let _ = env.set_object_array_element(&array, index as i32, &value);
+        let _ = env.delete_local_ref(value);
     }
     array.into_raw()
 }

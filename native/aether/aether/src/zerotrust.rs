@@ -389,8 +389,7 @@ fn access_client() -> Result<reqwest::Client> {
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            /* wa-patch:zerotrust-tls-verify */
             .cookie_store(true)
             // Each request over a connection of its own, as the WARP API calls go: no connection
             // is kept for the next one, over HTTP/1.1 or HTTP/2. The cookies stay with the client.
@@ -677,8 +676,7 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
+            /* wa-patch:zerotrust-tls-verify */
             .redirect(reqwest::redirect::Policy::none()),
     )?
     .build()

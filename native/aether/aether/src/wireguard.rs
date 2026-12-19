@@ -12,7 +12,7 @@ use crate::aethernoize::{self, AetherNoizeConfig};
 use crate::error::{AetherError, Result};
 use rand::RngExt;
 
-const TIMER_TICK: Duration = Duration::from_millis(250);
+const TIMER_TICK: Duration = Duration::from_millis(1000);
 const MAX_PACKET: usize = 65536;
 const VERIFY_RETRY_DELAYS: [Duration; 2] =
     [Duration::from_millis(750), Duration::from_millis(2_000)];

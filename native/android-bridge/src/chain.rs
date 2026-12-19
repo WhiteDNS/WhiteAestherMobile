@@ -217,7 +217,9 @@ unsafe extern "C" fn host_result(callback: *mut c_void, data: *const c_char) {
 unsafe extern "C" fn host_protect(_tun: *mut c_void, fd: c_int) {
     let protector = PROTECTOR.lock().clone();
     if let Some(protect) = protector {
-        protect(fd);
+        if !protect(fd) {
+            log::warn!("chain socket protector rejected fd {fd}");
+        }
     }
 }
 
