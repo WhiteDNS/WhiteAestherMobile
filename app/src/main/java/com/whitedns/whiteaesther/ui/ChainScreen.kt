@@ -46,6 +46,12 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import com.whitedns.whiteaesther.ChainState
 import com.whitedns.whiteaesther.R
 import com.whitedns.whiteaesther.data.AppSettings
@@ -248,11 +254,15 @@ private fun SourcesCard(settings: AppSettings, onSettingsChange: (AppSettings) -
                         ),
                     )
                 }
+                val useLabel = stringResource(R.string.a11y_use_source, source.name)
+                val removeLabel = stringResource(R.string.a11y_remove_source, source.name)
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     AetherSwitch(
+                        // Named, so TalkBack says which subscription it turns on.
+                        modifier = Modifier.semantics { contentDescription = useLabel },
                         checked = source.enabled,
                         onCheckedChange = { enabled ->
                             onSettingsChange(
@@ -274,8 +284,10 @@ private fun SourcesCard(settings: AppSettings, onSettingsChange: (AppSettings) -
                             .clickable(
                                 removeInteraction,
                                 LocalIndication.current,
+                                role = Role.Button,
                                 onClick = removeSource,
                             )
+                            .semantics { contentDescription = removeLabel }
                             .controllerFocus(removeInteraction, CircleShape)
                             .padding(horizontal = 11.dp, vertical = 6.dp),
                     ) {
@@ -552,7 +564,12 @@ private fun NodesCard(
 
         if (chainState.error != null) {
             Divider()
-            Note(chainState.error, modifier = Modifier.padding(horizontal = 15.dp))
+            Note(
+                chainState.error,
+                modifier = Modifier
+                    .padding(horizontal = 15.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+            )
         }
 
         if (connected || preview) {
@@ -710,16 +727,22 @@ private fun NodeRow(
     val colors = AetherTheme.colors
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
+    val pickLabel = stringResource(R.string.a11y_pick_node, name)
+    val delaySpoken = stringResource(if (supported) R.string.a11y_not_tested else R.string.a11y_no_value)
     Row(
         Modifier
             .fillMaxWidth()
             // Listed but not selectable. Choosing it would start a chain that
             // cannot authenticate, and the failure would look like the node.
             .tvControllerActivation(enabled = supported, onClick = onClick)
-            .clickable(
+            // The row is the radio button: TalkBack reads the node's name,
+            // kind and delay with "selected" or "not selected" in one stop.
+            .selectable(
+                selected = selected,
                 interactionSource = interaction,
                 indication = LocalIndication.current,
                 enabled = supported,
+                role = Role.RadioButton,
                 onClick = onClick,
             )
             .controllerFocus(interaction, shape, supported)
@@ -733,7 +756,9 @@ private fun NodeRow(
         // hide -- in front it read as "choose", and choosing did nothing.
         RadioButton(
             selected = selected,
-            onClick = onClick,
+            // Drawn only: a tap on it lands on the row, which chooses the
+            // same node. As its own target it was a second, unnamed stop.
+            onClick = null,
             enabled = supported,
             modifier = Modifier.testTag("chain-select-$name"),
             colors = RadioButtonDefaults.colors(selectedColor = colors.brand, unselectedColor = colors.text3),
@@ -771,6 +796,11 @@ private fun NodeRow(
                 }
             },
             style = AetherTheme.type.Data,
+            modifier = if (!supported || delay == null) {
+                Modifier.semantics { contentDescription = delaySpoken }
+            } else {
+                Modifier
+            },
             color = when {
                 !supported -> colors.text3
                 delay == null -> colors.text3
@@ -788,6 +818,7 @@ private fun NodeRow(
             // button, and shows no focus ring -- on a television that is a
             // control the remote can land on with nothing to say it has.
             modifier = Modifier
+                .semantics { contentDescription = pickLabel }
                 .testTag("chain-pick-$name")
                 .tvControllerActivation { onPickedChange(name) }
                 .controllerFocus(pickInteraction, RoundedCornerShape(8.dp)),

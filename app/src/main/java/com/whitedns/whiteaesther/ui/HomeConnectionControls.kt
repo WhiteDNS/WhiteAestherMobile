@@ -51,6 +51,8 @@ import com.whitedns.whiteaesther.data.Carrier
 import com.whitedns.whiteaesther.data.EngineMode
 import com.whitedns.whiteaesther.WorkerSetupActivity
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import android.content.Intent
 import com.whitedns.whiteaesther.core.ChainConfig
 import com.whitedns.whiteaesther.service.EngineStage
@@ -188,7 +190,8 @@ internal fun HomeConnectionControls(
                 Modifier.fillMaxWidth().verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp).padding(bottom = 24.dp),
             ) {
-                Text(stringResource(R.string.method_sheet_title), style = AetherTheme.type.PageTitle, color = colors.text)
+                Text(stringResource(R.string.method_sheet_title), style = AetherTheme.type.PageTitle, color = colors.text,
+                    modifier = Modifier.semantics { heading() })
                 Spacer(Modifier.height(12.dp))
                 SimpleMethodChoices(settings, support, onChange = onSettingsChange, onDone = { onChooseMethod(false) })
                 MoreConnectionSettings(
@@ -445,12 +448,17 @@ internal fun PsiphonCountries(settings: AppSettings, regions: List<String>, onCh
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         offered.forEach { region ->
-            val label = if (region.isEmpty()) {
+            val spoken = if (region.isEmpty()) {
                 stringResource(R.string.psiphon_region_best)
             } else {
-                listOfNotNull(countryFlag(region), countryName(region, locale)).joinToString(" ")
+                countryName(region, locale)
             }
-            Chip(label, selected = chosen == region, tag = "psiphon-country-${region.ifEmpty { "best" }}") {
+            val label = if (region.isEmpty()) {
+                spoken
+            } else {
+                listOfNotNull(countryFlag(region), spoken).joinToString(" ")
+            }
+            Chip(label, selected = chosen == region, tag = "psiphon-country-${region.ifEmpty { "best" }}", spoken = spoken) {
                 onChange(settings.copy(psiphonRegion = region))
             }
         }
@@ -458,7 +466,7 @@ internal fun PsiphonCountries(settings: AppSettings, regions: List<String>, onCh
 }
 
 @Composable
-private fun Chip(label: String, selected: Boolean, tag: String, onClick: () -> Unit) {
+private fun Chip(label: String, selected: Boolean, tag: String, spoken: String = label, onClick: () -> Unit) {
     val colors = AetherTheme.colors
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(10.dp)
@@ -480,6 +488,8 @@ private fun Chip(label: String, selected: Boolean, tag: String, onClick: () -> U
             style = AetherTheme.type.Small,
             color = if (selected) colors.brand else colors.text,
             textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+            // A flag emoji is read as "flag of ..." before the name it repeats.
+            modifier = if (spoken != label) Modifier.semantics { contentDescription = spoken } else Modifier,
         )
     }
 }
@@ -510,6 +520,7 @@ private fun MethodOption(
     val colors = AetherTheme.colors
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
+    val expandedState = stringResource(if (expanded) R.string.a11y_expanded else R.string.a11y_collapsed)
     Column(
         Modifier.fillMaxWidth().padding(vertical = 4.dp).clip(shape)
             .background(if (selected) colors.brand.copy(alpha = 0.07f) else colors.ink3)
@@ -521,6 +532,7 @@ private fun MethodOption(
                 .then(
                     if (expandable) {
                         Modifier.clickable(interaction, LocalIndication.current, role = Role.Button, onClick = onClick)
+                            .semantics { stateDescription = expandedState }
                     } else {
                         Modifier.selectable(selected = selected, role = Role.RadioButton, interactionSource = interaction,
                             indication = LocalIndication.current, onClick = onClick)
@@ -705,18 +717,23 @@ internal fun HomeTrafficStrip(
 @Composable
 private fun StripRow(vararg cells: Pair<Int, String>, tag: String? = null) {
     val colors = AetherTheme.colors
+    val noValue = stringResource(R.string.a11y_no_value)
     Row(
         Modifier.fillMaxWidth().then(if (tag != null) Modifier.testTag(tag) else Modifier),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         cells.forEach { (label, value) ->
             Column(
-                Modifier.weight(1f), horizontalAlignment = Alignment.CenterHorizontally,
+                // "Download, 1.2 MB/s" as one item, not a label and a number
+                // TalkBack reaches one swipe apart.
+                Modifier.weight(1f).semantics(mergeDescendants = true) {},
+                horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(3.dp),
             ) {
                 Text(stringResource(label), style = AetherTheme.type.Small, color = colors.text2)
                 Text(value, style = AetherTheme.type.Data, color = colors.text, maxLines = 1,
-                    overflow = TextOverflow.Ellipsis)
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = if (value == "—") Modifier.semantics { contentDescription = noValue } else Modifier)
             }
         }
     }
