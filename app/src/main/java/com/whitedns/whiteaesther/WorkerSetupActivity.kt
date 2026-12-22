@@ -45,6 +45,10 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.whitedns.whiteaesther.core.AppLocale
 import com.whitedns.whiteaesther.core.WorkerApi
@@ -136,17 +140,22 @@ internal fun WorkerSetupContent(
                     if (!model.busy) onConnect(deployment)
                 }
             }
-            model.error?.let { Note(it) }
+            model.error?.let { Note(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
             return@ScreenColumn
         }
         PageTitle(stringResource(R.string.worker_setup_title), stringResource(R.string.worker_setup_summary))
         if (model.busy) {
             Spacer(Modifier.height(12.dp))
-            LinearProgressIndicator(Modifier.fillMaxWidth().testTag("worker-progress"))
+            val working = stringResource(R.string.a11y_working)
+            LinearProgressIndicator(
+                Modifier.fillMaxWidth()
+                    .semantics { contentDescription = working; liveRegion = LiveRegionMode.Polite }
+                    .testTag("worker-progress"),
+            )
         }
         model.error?.let {
             Spacer(Modifier.height(12.dp))
-            Note(it, Modifier.testTag("worker-error"))
+            Note(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }.testTag("worker-error"))
         }
         model.deployments.forEach { deployment ->
             var domain by remember(deployment.key, deployment.customDomain) { mutableStateOf(deployment.customDomain) }

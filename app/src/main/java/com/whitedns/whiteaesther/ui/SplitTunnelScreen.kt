@@ -47,6 +47,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.core.graphics.drawable.toBitmap
 import com.whitedns.whiteaesther.R
 import com.whitedns.whiteaesther.data.AppSettings
@@ -293,6 +294,8 @@ private fun AppRow(app: InstalledApp, checked: Boolean, onToggle: (Boolean) -> U
                     app.label.take(1).uppercase(),
                     style = AetherTheme.type.RowTitle,
                     color = colors.text2,
+                    // A placeholder picture, not words: the name follows.
+                    modifier = Modifier.clearAndSetSemantics {},
                 )
             }
         }

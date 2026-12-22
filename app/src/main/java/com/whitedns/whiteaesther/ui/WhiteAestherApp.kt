@@ -562,8 +562,11 @@ private fun TabBar(selected: Tab?, onSelect: (Tab) -> Unit) {
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(5.dp),
                     ) {
-                        Icon(tab.icon, label, Modifier.size(22.dp), if (active) colors.brand else colors.text2)
-                        if (!largeText || active) {
+                        val labelShown = !largeText || active
+                        // The label is read from the text below when it is shown;
+                        // naming the icon too made TalkBack say every tab twice.
+                        Icon(tab.icon, if (labelShown) null else label, Modifier.size(22.dp), if (active) colors.brand else colors.text2)
+                        if (labelShown) {
                             Text(label, style = AetherTheme.type.Small,
                                 color = if (active) colors.brand else colors.text2,
                                 maxLines = 1, overflow = TextOverflow.Ellipsis)

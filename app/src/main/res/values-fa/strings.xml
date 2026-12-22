@@ -713,4 +713,17 @@
     <string name="method_manage_nodes">مدیریت نودهای پروکسی</string>
     <string name="advanced_section_connection">اتصال</string>
     <string name="method_aether_expert">تنظیمات تخصصی اتر</string>
+    <!-- Spoken by TalkBack only -->
+    <string name="a11y_expanded">باز</string>
+    <string name="a11y_collapsed">بسته</string>
+    <string name="a11y_hop_connected">%1$s: متصل</string>
+    <string name="a11y_hop_connecting">%1$s: در حال اتصال</string>
+    <string name="a11y_hop_failed">%1$s: ناموفق</string>
+    <string name="a11y_hop_stopped">%1$s: متوقف</string>
+    <string name="a11y_no_value">در دسترس نیست</string>
+    <string name="a11y_not_tested">آزمایش نشده</string>
+    <string name="a11y_use_source">استفاده از %1$s</string>
+    <string name="a11y_remove_source">حذف %1$s</string>
+    <string name="a11y_pick_node">انتخاب %1$s برای آزمایش یا حذف</string>
+    <string name="a11y_working">در حال انجام</string>
 </resources>
