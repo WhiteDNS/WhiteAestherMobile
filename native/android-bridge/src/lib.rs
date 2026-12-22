@@ -1018,6 +1018,7 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
     mut env: JNIEnv<'_>,
     _class: JClass<'_>,
     config: JString<'_>,
+    for_connection: jboolean,
 ) -> jstring {
     install_logger();
     catch_unwind(AssertUnwindSafe(|| {
@@ -1058,6 +1059,10 @@ pub extern "system" fn Java_com_whitedns_whiteaesther_core_NativeAetherBridge_na
                             .await
                             .map_err(|_| "post-quantum endpoint search timed out".to_string())?
                             .map_err(|error| error.to_string())
+                        } else if for_connection != JNI_FALSE {
+                            aether::prepare_embedded_connection(&embedded)
+                                .await
+                                .map_err(|error| error.to_string())
                         } else {
                             aether::prepare_embedded(&embedded)
                                 .await

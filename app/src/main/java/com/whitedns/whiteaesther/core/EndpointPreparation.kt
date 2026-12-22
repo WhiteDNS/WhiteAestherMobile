@@ -135,7 +135,8 @@ internal suspend fun preferPostQuantumEndpoint(
 
 private suspend fun prepareCompatibleEndpoint(context: Context, config: String, budgetMillis: Long): Result<EndpointPreparation> {
     if (!JSONObject(config).optBoolean("advancedDiscovery")) {
-        return withContext(Dispatchers.IO) { NativeAetherBridge.prepare(config) }.map { EndpointPreparation(config, it) }
+        return withContext(Dispatchers.IO) { NativeAetherBridge.prepare(config, forConnection = true) }
+            .map { EndpointPreparation(config, it) }
     }
     return coroutineScope {
         val network = NetworkIdentity.current(context)

@@ -88,7 +88,8 @@ object NativeAetherBridge {
 
     fun validate(configJson: String): NativeResult = call { validateConfig(configJson) }.toResult()
 
-    fun prepare(configJson: String): Result<PreparedEngine> = call { nativePrepare(configJson) }
+    fun prepare(configJson: String, forConnection: Boolean = false): Result<PreparedEngine> =
+        call { nativePrepare(configJson, forConnection) }
         .fold(
             onSuccess = { raw ->
                 runCatching {
@@ -234,7 +235,7 @@ object NativeAetherBridge {
     private external fun nativeImportIdentity(configPath: String, payload: String): String
 
     @JvmStatic
-    private external fun nativePrepare(configJson: String): String
+    private external fun nativePrepare(configJson: String, forConnection: Boolean): String
 
     @JvmStatic
     private external fun nativeProvision(configJson: String): String

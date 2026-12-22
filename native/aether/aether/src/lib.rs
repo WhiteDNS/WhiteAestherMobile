@@ -906,6 +906,27 @@ pub async fn provision_embedded(config: &EmbeddedConfig) -> Result<Vec<String>> 
 }
 
 pub async fn prepare_embedded(config: &EmbeddedConfig) -> Result<EmbeddedPrepared> {
+    prepare_embedded_route(config, false).await
+}
+
+/// Prepare an actual connection, whose live tunnel validates a pinned MASQUE peer.
+pub async fn prepare_embedded_connection(config: &EmbeddedConfig) -> Result<EmbeddedPrepared> {
+    prepare_embedded_route(config, true).await
+}
+
+fn pinned_masque_peer(config: &EmbeddedConfig) -> Option<SocketAddr> {
+    if config.peer_fallback || config.protocol() != Protocol::Masque {
+        return None;
+    }
+    config
+        .peer
+        .filter(|peer| peer_matches_ip_scan(*peer, &config.ip_scan))
+}
+
+async fn prepare_embedded_route(
+    config: &EmbeddedConfig,
+    for_connection: bool,
+) -> Result<EmbeddedPrepared> {
     tls::check_tls_options()?;
     quic::masque_sni()?;
     upstream::check_setting()?;
@@ -948,7 +969,11 @@ pub async fn prepare_embedded(config: &EmbeddedConfig) -> Result<EmbeddedPrepare
     // costs exactly what preparing a single one does.
     let peer = match config.protocol() {
         Protocol::Masque | Protocol::MasqueInMasque | Protocol::WireGuardOverMasque => {
-            let peer = select_embedded_peer(&mut identity, config, &config_path).await?;
+            let pinned = for_connection.then(|| pinned_masque_peer(config)).flatten();
+            let peer = match pinned {
+                Some(peer) => peer,
+                None => select_embedded_peer(&mut identity, config, &config_path).await?,
+            };
             persist_masque_profile(&config.identity_site(), &identity).await?;
             peer
         }
@@ -6598,6 +6623,30 @@ device_id = \"dev-shared\"
         assert_eq!(vec!["dev-masque".to_string()], devices);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn only_a_strict_masque_peer_can_be_validated_on_the_live_connection() {
+        let peer = "192.0.2.1:443".parse().unwrap();
+        let mut config = EmbeddedConfig {
+            config_path: "aether.toml".into(),
+            protocol: "masque".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            peer: Some(peer),
+            peer_fallback: false,
+            scan_mode: "balanced".into(),
+            ip_scan: "v4".into(),
+            access: socks::Access::default(),
+        };
+        assert_eq!(pinned_masque_peer(&config), Some(peer));
+        config.peer_fallback = true;
+        assert_eq!(pinned_masque_peer(&config), None);
+        config.peer_fallback = false;
+        config.ip_scan = "v6".into();
+        assert_eq!(pinned_masque_peer(&config), None);
+        config.ip_scan = "v4".into();
+        config.protocol = "wireguard".into();
+        assert_eq!(pinned_masque_peer(&config), None);
     }
 
     /// The store answers, and the older build's file is kept current.
