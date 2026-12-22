@@ -73,6 +73,13 @@ import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.RoutingPreset
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import com.whitedns.whiteaesther.core.CarrierStage
 import com.whitedns.whiteaesther.core.EndpointProbeProfile
 import com.whitedns.whiteaesther.core.applyTo
@@ -228,8 +235,21 @@ private fun CarrierPathRow(
 ) {
     val colors = AetherTheme.colors
     val arrow = if (LocalLayoutDirection.current == LayoutDirection.Rtl) "\u2190" else "\u2192"
+    // The row is three-letter codes, arrows and symbols. Read out, that is
+    // "A E T check mark"; spoken, each hop is its name and how far it got.
+    val spoken = path.map { hop ->
+        stringResource(
+            when (hop.stage) {
+                CarrierStage.CONNECTED -> R.string.a11y_hop_connected
+                CarrierStage.FAILED -> R.string.a11y_hop_failed
+                CarrierStage.CONNECTING -> R.string.a11y_hop_connecting
+                CarrierStage.STOPPED -> R.string.a11y_hop_stopped
+            },
+            stringResource(hop.carrier.label),
+        )
+    }.joinToString(", ")
     Row(
-        modifier = modifier,
+        modifier = modifier.clearAndSetSemantics { contentDescription = spoken },
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
     ) {
@@ -381,6 +401,9 @@ fun HomeScreen(
                     ConnectState.FAILED -> colors.signalFailed
                     else -> colors.text2
                 },
+                // Spoken when it changes, so a TalkBack user hears "Connected"
+                // or "Couldn't connect" without having to go looking for it.
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
             if (status.stage == EngineStage.CONNECTED && status.connectedAtMillis != null) {
                 Text(
@@ -473,10 +496,12 @@ fun HomeScreen(
         AetherCard {
             val interaction = remember { MutableInteractionSource() }
             val toggle = { detailsExpanded = !detailsExpanded }
+            val detailsState = stringResource(if (detailsExpanded) R.string.a11y_expanded else R.string.a11y_collapsed)
             Row(
                 Modifier.fillMaxWidth().heightIn(min = 56.dp)
                     .tvControllerActivation(onClick = toggle)
                     .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = toggle)
+                    .semantics { stateDescription = detailsState }
                     .controllerFocus(interaction, RoundedCornerShape(8.dp)).testTag("home-details-toggle")
                     .padding(horizontal = 16.dp, vertical = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -987,6 +1012,7 @@ internal fun TorBridgeSettings(
                     Spacer(Modifier.height(8.dp))
                     Text(
                         message.text,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                         style = AetherTheme.type.Data,
                         // Red is for a fault. Tor having no
                         // recommendation for a country is Tor saying
@@ -1406,6 +1432,7 @@ fun EndpointScreen(
                         ?: stringResource(R.string.not_searched_yet),
                     style = AetherTheme.type.Data,
                     color = if (scannerState.error != null) colors.signalFailed else colors.text2,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
                 scannerState.discovery?.let { progress ->
                     Spacer(Modifier.height(8.dp))
@@ -1457,7 +1484,14 @@ fun EndpointScreen(
                         .fillMaxWidth()
                         .background(if (selected) colors.brand.copy(alpha = 0.08f) else Color.Transparent)
                         .tvControllerActivation(onClick = { if (scannerState.operation == null) selectResult() })
-                        .clickable(interaction, LocalIndication.current, enabled = scannerState.operation == null, onClick = selectResult)
+                        .selectable(
+                            selected = selected,
+                            interactionSource = interaction,
+                            indication = LocalIndication.current,
+                            enabled = scannerState.operation == null,
+                            role = Role.RadioButton,
+                            onClick = selectResult,
+                        )
                         .controllerFocus(interaction, shape)
                         .testTag("endpoint-result-${result.peer}-${result.profile?.transport?.wireName}")
                         .padding(horizontal = 15.dp, vertical = 12.dp),
@@ -2487,7 +2521,7 @@ private fun CommunityFooter() {
                 .background(colors.cyan.copy(alpha = 0.10f))
                 .border(1.dp, colors.cyan.copy(alpha = 0.34f), CircleShape)
                 .tvControllerActivation(onClick = openCommunity)
-                .clickable(interaction, LocalIndication.current, onClick = openCommunity)
+                .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = openCommunity)
                 .controllerFocus(interaction, CircleShape)
                 .testTag("telegram-link")
                 .padding(start = 16.dp, end = 20.dp, top = 11.dp, bottom = 11.dp),
@@ -2708,7 +2742,13 @@ fun DiagnosticsScreen(
             ) {
                 shown.takeLast(60).forEach { entry ->
                     Divider()
-                    Column(Modifier.padding(horizontal = 15.dp, vertical = 8.dp)) {
+                    // One stop per event for TalkBack: time, level, tag and
+                    // message together, instead of four swipes per line.
+                    Column(
+                        Modifier
+                            .semantics(mergeDescendants = true) {}
+                            .padding(horizontal = 15.dp, vertical = 8.dp),
+                    ) {
                         Row(horizontalArrangement = Arrangement.spacedBy(9.dp)) {
                             Text(entry.formattedTime(), style = AetherTheme.type.LogLine, color = colors.text3)
                             Text(
@@ -2817,7 +2857,7 @@ private fun CheckRow(
                         )
                         .controllerFocus(interaction, shape)
                 } else {
-                    Modifier
+                    Modifier.semantics(mergeDescendants = true) {}
                 },
             )
             .padding(horizontal = 15.dp, vertical = 12.dp),

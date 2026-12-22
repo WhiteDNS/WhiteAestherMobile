@@ -757,4 +757,17 @@
     <string name="aether_profile_save">ذخیرهٔ پروفایل</string>
     <string name="aether_profile_invalid">نام، آدرس، نام سرور و کد کشور را بررسی کنید.</string>
     <string name="aether_profile_change_failed">به‌روزرسانی پروفایل انجام نشد.</string>
+    <!-- Spoken by TalkBack only -->
+    <string name="a11y_expanded">باز</string>
+    <string name="a11y_collapsed">بسته</string>
+    <string name="a11y_hop_connected">%1$s: متصل</string>
+    <string name="a11y_hop_connecting">%1$s: در حال اتصال</string>
+    <string name="a11y_hop_failed">%1$s: ناموفق</string>
+    <string name="a11y_hop_stopped">%1$s: متوقف</string>
+    <string name="a11y_no_value">در دسترس نیست</string>
+    <string name="a11y_not_tested">آزمایش نشده</string>
+    <string name="a11y_use_source">استفاده از %1$s</string>
+    <string name="a11y_remove_source">حذف %1$s</string>
+    <string name="a11y_pick_node">انتخاب %1$s برای آزمایش یا حذف</string>
+    <string name="a11y_working">در حال انجام</string>
 </resources>

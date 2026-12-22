@@ -763,4 +763,17 @@
     <string name="aether_profile_save">Save profile</string>
     <string name="aether_profile_invalid">Check the name, endpoint, SNI, and country code.</string>
     <string name="aether_profile_change_failed">Could not update this profile.</string>
+    <!-- Spoken by TalkBack only -->
+    <string name="a11y_expanded">Expanded</string>
+    <string name="a11y_collapsed">Collapsed</string>
+    <string name="a11y_hop_connected">%1$s: connected</string>
+    <string name="a11y_hop_connecting">%1$s: connecting</string>
+    <string name="a11y_hop_failed">%1$s: failed</string>
+    <string name="a11y_hop_stopped">%1$s: stopped</string>
+    <string name="a11y_no_value">Not available</string>
+    <string name="a11y_not_tested">Not tested</string>
+    <string name="a11y_use_source">Use %1$s</string>
+    <string name="a11y_remove_source">Remove %1$s</string>
+    <string name="a11y_pick_node">Pick %1$s to test or remove</string>
+    <string name="a11y_working">Working</string>
 </resources>
