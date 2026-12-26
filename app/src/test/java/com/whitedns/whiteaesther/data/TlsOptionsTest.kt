@@ -77,6 +77,20 @@ class TlsOptionsTest {
         assertEquals(list, recovered.getString("echConfigList"))
     }
 
+    @Test fun headerSplitPresetSurvivesStorageAndAutomaticRecipeSelection() {
+        val options = TlsOptions(fragmentMode = TlsFragmentMode.HEADER_SPLIT)
+        assertEquals(options, TlsOptions.decode(options.encode()))
+        val config = JSONObject().put("transport", "h2").put("fragmentTls", true)
+        options.applyTo(config)
+        assertEquals("header-split", config.getString("helloShape"))
+        assertEquals(AutoRoute.AETHER_H2_HEADER_SPLIT, AutoRoute.ofEngineConfig(config.toString()))
+        val autoConfig = JSONObject().put("transport", "h2").put("fragmentTls", true).put("fragmentMode", "auto")
+        val replayed = JSONObject(AutoPlanner.engineConfig(autoConfig.toString(), AutoRoute.AETHER_H2_HEADER_SPLIT, false))
+        assertEquals("header-split", replayed.getString("helloShape"))
+        assertTrue(replayed.getBoolean("fragmentTls"))
+        assertEquals(30_000L, AutoPlanner.budgetMs(AutoRoute.AETHER_H2_HEADER_SPLIT))
+    }
+
     @Test fun manualPresetIsNotReplacedByAnAutomaticRung() {
         val config = JSONObject().put("fragmentTls", true)
         TlsOptions(fragmentMode = TlsFragmentMode.COMPACT).applyTo(config)

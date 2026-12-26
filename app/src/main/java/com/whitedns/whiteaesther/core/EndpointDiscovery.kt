@@ -261,6 +261,7 @@ class EndpointDiscovery(
             return listOf(
                 primary, sibling,
                 h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.RECORDS),
+                h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.HEADER_SPLIT),
                 h2.copy(encryptedHello = true),
                 primary.copy(transport = TunnelProtocol.H3, encryptedHello = true),
             ).distinct()

@@ -585,6 +585,7 @@
     <string name="warp_wireguard_carried_inside_masque">WARP WireGuard inside a MASQUE tunnel; no personal server needed</string>
     <string name="tls_records_preset">TLS records preset</string>
     <string name="tls_compact_preset">Compact preset</string>
+    <string name="tls_header_split_preset">TLS header split</string>
     <string name="tls_custom">Custom</string>
     <string name="tls_fragment_size">Fragment bytes: one value or range, e.g. 16-32</string>
     <string name="tls_fragment_delay">Delay in milliseconds: one value or range, e.g. 2-10</string>

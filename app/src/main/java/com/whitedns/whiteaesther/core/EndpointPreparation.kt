@@ -59,7 +59,7 @@ class AutomaticEndpointPreparation(
             val tls = JSONObject(base).put("splitSni", json.optBoolean("fragmentSni", true))
             // The automatic planner's shape is part of the tested recipe.
             if (json.optString("fragmentMode", "auto") == "auto" &&
-                json.optString("helloShape") in listOf("records", "compact")) {
+                json.optString("helloShape") in listOf("records", "compact", "header-split")) {
                 tls.put("fragmentMode", json.getString("helloShape"))
             }
             return AppSettings(

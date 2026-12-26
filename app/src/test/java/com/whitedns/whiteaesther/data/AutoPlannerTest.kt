@@ -394,6 +394,7 @@ class AutoPlannerTest {
                 AutoRoute.AETHER_H2_FRAGMENT,
                 AutoRoute.AETHER_H2_ECH,
                 AutoRoute.AETHER_H3_ECH,
+                AutoRoute.AETHER_H2_HEADER_SPLIT,
                 AutoRoute.AETHER_H2_COMPACT,
                 AutoRoute.AETHER_H2_IPV6,
                 AutoRoute.AETHER_WOM,

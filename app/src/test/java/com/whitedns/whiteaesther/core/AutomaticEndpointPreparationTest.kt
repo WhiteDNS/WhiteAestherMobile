@@ -93,6 +93,12 @@ class AutomaticEndpointPreparationTest {
         assertEquals("v6", result.getString("ipScan"))
         assertEquals("compact", result.getString("helloShape"))
         assertEquals("compact", result.getString("fragmentMode"))
+
+        val headerSplit = JSONObject(base).put("fragmentTls", true)
+            .put("helloShape", "header-split").toString()
+        val hsResult = JSONObject(AutomaticEndpointPreparation.configuration(headerSplit, AutomaticEndpointPreparation.settings(headerSplit)))
+        assertEquals("header-split", hsResult.getString("helloShape"))
+        assertEquals("header-split", hsResult.getString("fragmentMode"))
     }
 
     @Test fun postQuantumPreflightUsesTheHybridPeerAndCarriesThatPolicyIntoTheConnection() = runTest {

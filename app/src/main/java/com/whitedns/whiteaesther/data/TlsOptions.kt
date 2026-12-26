@@ -8,6 +8,7 @@ enum class TlsFragmentMode(val wireName: String, val label: Int) {
     AUTOMATIC("auto", R.string.protocol_automatic),
     RECORDS("records", R.string.tls_records_preset),
     COMPACT("compact", R.string.tls_compact_preset),
+    HEADER_SPLIT("header-split", R.string.tls_header_split_preset),
     CUSTOM("custom", R.string.tls_custom),
 }
 
@@ -59,7 +60,7 @@ data class TlsOptions(
     fun applyTo(json: JSONObject) {
         val fragmentEnabled = json.optBoolean("fragmentTls")
         json.put("fragmentMode", if (fragmentEnabled) fragmentMode.wireName else "auto")
-        json.put("helloShape", if (fragmentEnabled && fragmentMode in setOf(TlsFragmentMode.RECORDS, TlsFragmentMode.COMPACT)) fragmentMode.wireName else "")
+        json.put("helloShape", if (fragmentEnabled && fragmentMode in setOf(TlsFragmentMode.RECORDS, TlsFragmentMode.COMPACT, TlsFragmentMode.HEADER_SPLIT)) fragmentMode.wireName else "")
         json.put("fragmentSize", if (fragmentEnabled && fragmentMode == TlsFragmentMode.CUSTOM) fragmentSize.trim() else "")
         json.put("fragmentDelay", if (fragmentEnabled && fragmentMode == TlsFragmentMode.CUSTOM) fragmentDelay.trim() else "")
         json.put("fragmentSni", splitSni)

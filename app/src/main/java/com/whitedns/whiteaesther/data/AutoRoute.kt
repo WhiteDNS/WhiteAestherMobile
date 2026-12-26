@@ -80,6 +80,7 @@ enum class AutoRoute(
 
     AETHER_H2_RECORDS("aether-h2-records", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "records"),
     AETHER_H2_COMPACT("aether-h2-compact", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "compact"),
+    AETHER_H2_HEADER_SPLIT("aether-h2-header-split", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "header-split"),
     AETHER_H2_IPV6("aether-h2-ipv6", Carrier.AETHER, engineTransport = "h2", engineIpScan = "v6"),
     AETHER_WOM("aether-wom", Carrier.AETHER, engineTransport = "wom"),
 
@@ -137,6 +138,7 @@ enum class AutoRoute(
                     json.optString("ipScan") == "v6" -> AETHER_H2_IPV6
                     json.optString("helloShape") == "records" -> AETHER_H2_RECORDS
                     json.optString("helloShape") == "compact" -> AETHER_H2_COMPACT
+                    json.optString("helloShape") == "header-split" -> AETHER_H2_HEADER_SPLIT
                     json.optBoolean("encryptedHello") -> AETHER_H2_ECH
                     json.optBoolean("fragmentTls") -> AETHER_H2_FRAGMENT
                     json.optString("scanMode") == "turbo" -> AETHER_H2_QUICK
@@ -446,8 +448,11 @@ object AutoPlanner {
         } else {
             listOf(AutoRoute.AETHER_H2_FRAGMENT, AutoRoute.AETHER_H2_ECH, AutoRoute.AETHER_H3_ECH)
         }
-        val recovery = listOf(AutoRoute.AETHER_H2_RECORDS, AutoRoute.AETHER_H2_COMPACT) +
-            listOf(AutoRoute.AETHER_H2_IPV6).filter { options.allowIpv6 }
+        val recovery = listOf(
+            AutoRoute.AETHER_H2_RECORDS,
+            AutoRoute.AETHER_H2_HEADER_SPLIT,
+            AutoRoute.AETHER_H2_COMPACT,
+        ) + listOf(AutoRoute.AETHER_H2_IPV6).filter { options.allowIpv6 }
         val lane = if (options.engineCanSearchDeeper) {
             plain + listOf(AutoRoute.AETHER_H2_RECORDS) + tactics + recovery.drop(1) +
                 listOf(AutoRoute.AETHER_WOM, AutoRoute.AETHER_H2_FULL, AutoRoute.AETHER_MIM)
@@ -605,6 +610,7 @@ object AutoPlanner {
         // costs what a quick rung costs.
         AutoRoute.AETHER_H2_FRAGMENT, AutoRoute.AETHER_H3_ECH, AutoRoute.AETHER_H2_ECH,
         AutoRoute.AETHER_H2_RECORDS, AutoRoute.AETHER_H2_COMPACT, AutoRoute.AETHER_H2_IPV6 -> 45_000L
+        AutoRoute.AETHER_H2_HEADER_SPLIT -> 30_000L
         AutoRoute.AETHER_WOM -> 120_000L
         AutoRoute.AETHER_H2_FULL -> 180_000L
         // An outer tunnel, then up to six inner handshakes at twelve seconds

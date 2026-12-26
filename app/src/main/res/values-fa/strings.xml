@@ -579,6 +579,7 @@
     <string name="warp_wireguard_carried_inside_masque">وایرگارد وارپ داخل تونل MASQUE؛ بدون نیاز به سرور شخصی</string>
     <string name="tls_records_preset">پیش‌تنظیم رکوردهای TLS</string>
     <string name="tls_compact_preset">پیش‌تنظیم فشرده</string>
+    <string name="tls_header_split_preset">برش هدر TLS</string>
     <string name="tls_custom">سفارشی</string>
     <string name="tls_fragment_size">اندازه قطعه به بایت: عدد یا بازه، مانند 16-32</string>
     <string name="tls_fragment_delay">تأخیر به میلی‌ثانیه: عدد یا بازه، مانند 2-10</string>

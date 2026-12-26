@@ -364,8 +364,11 @@ impl BridgeConfig {
         ) {
             return Err("transport must be h3, h2, wg, wiw, mim or wom".into());
         }
-        if !matches!(config.hello_shape.as_str(), "" | "records" | "compact") {
-            return Err("helloShape must be empty, records or compact".into());
+        if !matches!(
+            config.hello_shape.as_str(),
+            "" | "records" | "compact" | "header-split"
+        ) {
+            return Err("helloShape must be empty, records, compact or header-split".into());
         }
         if config.fragment_tls {
             validate_fragment_range(&config.fragment_size, 1, 16384, "fragmentSize")?;
@@ -1752,7 +1755,7 @@ mod tests {
         let legacy = BridgeConfig::parse(r#"{"mode":"proxy","configPath":"aether.toml"}"#).unwrap();
         assert!(legacy.hello_shape.is_empty());
         assert!(!legacy.fast_connect);
-        for shape in ["records", "compact"] {
+        for shape in ["records", "compact", "header-split"] {
             let config = BridgeConfig::parse(&format!(
                 r#"{{"mode":"proxy","configPath":"aether.toml","transport":"h2","helloShape":"{shape}","fastConnect":true}}"#
             )).unwrap();
