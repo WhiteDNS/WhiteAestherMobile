@@ -22,6 +22,7 @@ class AutomaticEndpointPreparation(
         base: String,
         budgetMillis: Long,
         hints: List<EndpointScanResult> = emptyList(),
+        nextSni: String? = null,
         onUpdate: (DiscoveryUpdate) -> Unit = {},
     ): Result<EndpointPreparation> {
         val started = nowMillis()
@@ -35,7 +36,9 @@ class AutomaticEndpointPreparation(
         val remaining = budgetMillis - (nowMillis() - started) - CONNECT_RESERVE_MS
         if (remaining <= 0) return Result.failure(IllegalStateException("identity preparation used the connection budget"))
         val discovered = EndpointDiscovery(backend, networkUnchanged, nowMillis).discover(
-            settings, settings.transport, hints, budgetMillis = remaining, targetVerified = 1,
+            settings, settings.transport, hints, budgetMillis = remaining, targetVerified = 1, automaticSni = true,
+            nextSni = nextSni,
+            fixedTransport = JSONObject(base).optBoolean("fixedTransport"),
             onUpdate = onUpdate,
         )
         if (!networkUnchanged() || discovered.stage != DiscoveryStage.COMPLETE) {
@@ -59,7 +62,7 @@ class AutomaticEndpointPreparation(
             val tls = JSONObject(base).put("splitSni", json.optBoolean("fragmentSni", true))
             // The automatic planner's shape is part of the tested recipe.
             if (json.optString("fragmentMode", "auto") == "auto" &&
-                json.optString("helloShape") in listOf("records", "compact")) {
+                json.optString("helloShape") in listOf("records", "compact", "header-split")) {
                 tls.put("fragmentMode", json.getString("helloShape"))
             }
             return AppSettings(
@@ -132,7 +135,8 @@ internal suspend fun preferPostQuantumEndpoint(
 
 private suspend fun prepareCompatibleEndpoint(context: Context, config: String, budgetMillis: Long): Result<EndpointPreparation> {
     if (!JSONObject(config).optBoolean("advancedDiscovery")) {
-        return withContext(Dispatchers.IO) { NativeAetherBridge.prepare(config) }.map { EndpointPreparation(config, it) }
+        return withContext(Dispatchers.IO) { NativeAetherBridge.prepare(config, forConnection = true) }
+            .map { EndpointPreparation(config, it) }
     }
     return coroutineScope {
         val network = NetworkIdentity.current(context)
@@ -143,6 +147,9 @@ private suspend fun prepareCompatibleEndpoint(context: Context, config: String, 
         }
         val settings = AutomaticEndpointPreparation.settings(config)
         val memory = EndpointDiscoveryMemory(context)
+        val customSni = settings.tlsOptions.masqueSniCandidates()
+        var nextSni = memory.nextSni(network.key, settings)
+        var lastPass = 0
         val watchdog = launch {
             val deadline = System.nanoTime() / 1_000_000 + budgetMillis
             while (isActive) {
@@ -165,11 +172,25 @@ private suspend fun prepareCompatibleEndpoint(context: Context, config: String, 
                     EndpointScanResult(it, 0, EndpointProbeProfile.from(settings))
                 }
                 listOfNotNull(pinned) + memory.read(network.key, settings)
-            }) { update ->
-                if (update.results.any { it.successfulChecks > 0 }) memory.write(network.key, settings, update.results)
+            }, nextSni) { update ->
+                if (!sameNetwork()) return@run
+                // Resume the custom list on the next attempt when a short pass runs out of time.
+                if (update.stage == DiscoveryStage.SEARCHING && update.pass != lastPass) {
+                    lastPass = update.pass
+                    val index = customSni.indexOf(update.profile?.tlsOptions?.masqueSni)
+                    if (index >= 0 && settings.tlsOptions.masqueSni.isBlank()) {
+                        nextSni = customSni[(index + 1) % customSni.size]
+                        memory.write(network.key, settings, update.results, nextSni)
+                    }
+                }
+                if (update.results.any { it.successfulChecks > 0 }) memory.write(network.key, settings, update.results, nextSni)
             }.also { result ->
                 result.fold(
-                    onSuccess = { EngineLog.record(LogLevel.INFO, "auto-scanner", "traffic-verified ${JSONObject(it.config).optString("transport")} endpoint ${it.engine.peer}") },
+                    onSuccess = {
+                        val chosen = JSONObject(it.config)
+                        val sni = chosen.optString("masqueSni").ifBlank { "default" }
+                        EngineLog.record(LogLevel.INFO, "auto-scanner", "traffic-verified ${chosen.optString("transport")} endpoint ${it.engine.peer}, SNI $sni")
+                    },
                     onFailure = { EngineLog.record(LogLevel.WARN, "auto-scanner", it.message ?: "preparation failed") },
                 )
             }

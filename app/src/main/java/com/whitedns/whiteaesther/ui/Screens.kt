@@ -73,6 +73,7 @@ import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.RoutingPreset
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.LayoutDirection
+import com.whitedns.whiteaesther.NetworkDiagUiState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -81,7 +82,9 @@ import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
 import com.whitedns.whiteaesther.core.CarrierStage
+import com.whitedns.whiteaesther.core.DiagRegion
 import com.whitedns.whiteaesther.core.EndpointProbeProfile
+import com.whitedns.whiteaesther.core.NetworkDiagSummary
 import com.whitedns.whiteaesther.core.applyTo
 import com.whitedns.whiteaesther.data.Carrier
 import com.whitedns.whiteaesther.core.TorBridges
@@ -96,6 +99,7 @@ import com.whitedns.whiteaesther.data.ScanStrategy
 import com.whitedns.whiteaesther.data.ThemeMode
 import com.whitedns.whiteaesther.data.TunnelProtocol
 import com.whitedns.whiteaesther.data.TlsFragmentMode
+import com.whitedns.whiteaesther.data.MasqueOpener
 import com.whitedns.whiteaesther.data.UpdateChecker
 import com.whitedns.whiteaesther.service.EngineStage
 import com.whitedns.whiteaesther.service.HopStatus
@@ -443,7 +447,7 @@ fun HomeScreen(
             onOpenAdvancedGroup = onOpenAdvancedGroup,
         )
 
-        val attention = homeAttention(settings, status)
+        val attention = homeAttention(settings.forConnection(), status)
         if (attention != null) {
             if (attention.proxyAddress != null) {
                 val context = androidx.compose.ui.platform.LocalContext.current
@@ -1895,6 +1899,30 @@ fun StealthScreen(
                     SettingsPlainField(settings.tlsOptions.masqueSni, "masque-sni-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSni = it)))
                     }
+                    Text(stringResource(R.string.masque_sni_pool), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueSniPool, "masque-sni-pool-field", singleLine = false) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSniPool = it)))
+                    }
+                    Note(stringResource(R.string.masque_sni_pool_help))
+                    Text(stringResource(R.string.masque_opener), style = AetherTheme.type.Small, color = colors.text2)
+                    MasqueOpener.entries.forEach { opener ->
+                        CheckRow(stringResource(opener.label), "", settings.tlsOptions.masqueOpener == opener) {
+                            onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueOpener = opener)))
+                        }
+                    }
+                    Text(stringResource(R.string.masque_nat64), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueNat64, "masque-nat64-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueNat64 = it)))
+                    }
+                    Note(stringResource(R.string.masque_nat64_help))
+                    Text(stringResource(R.string.masque_handshake_via), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueHandshakeVia, "masque-handshake-via-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueHandshakeVia = it)))
+                    }
+                    Note(stringResource(R.string.masque_handshake_via_help))
+                    CheckRow(stringResource(R.string.masque_wom_http3), "", settings.tlsOptions.masqueWomHttp3) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueWomHttp3 = !settings.tlsOptions.masqueWomHttp3)))
+                    }
                     Text(stringResource(R.string.warp_api_host), style = AetherTheme.type.Small, color = colors.text2)
                     SettingsPlainField(settings.tlsOptions.apiHost, "warp-api-host-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(apiHost = it)))
@@ -2052,6 +2080,7 @@ private fun LanCredentialField(
 private fun SettingsPlainField(
     value: String,
     tag: String,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     var text by rememberSaveable(tag) { mutableStateOf(value) }
@@ -2061,7 +2090,7 @@ private fun SettingsPlainField(
     LaunchedEffect(value, editing) {
         if (!editing) text = value
     }
-    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }) { entered ->
+    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }, singleLine = singleLine) { entered ->
         text = entered
         onValueChange(entered)
     }
@@ -2079,6 +2108,7 @@ internal fun PlainField(
     value: String,
     tag: String,
     modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -2092,7 +2122,9 @@ internal fun PlainField(
             .testTag(tag),
         interactionSource = interaction,
         textStyle = AetherTheme.type.Data.copy(color = colors.text),
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 3,
+        maxLines = if (singleLine) 1 else 8,
         shape = RoundedCornerShape(14.dp),
         colors = TextFieldDefaults.colors(
             focusedContainerColor = colors.ink1,
@@ -2659,24 +2691,63 @@ fun DiagnosticsScreen(
     onShare: (String) -> Unit,
     onCopy: (String) -> Unit,
     onClear: () -> Unit,
+    diagState: NetworkDiagUiState = NetworkDiagUiState(),
+    onSetDiagRegion: (DiagRegion) -> Unit = {},
+    onSetDiagQuickOnly: (Boolean) -> Unit = {},
+    onRunNetworkDiag: (Boolean) -> Unit = {},
+    onCancelNetworkDiag: () -> Unit = {},
+    onApplyDiagRecommendations: () -> Unit = {},
+    onShareHtmlReport: (String) -> Unit = {},
 ) {
     val colors = AetherTheme.colors
     var detail by rememberSaveable { mutableStateOf(LogDetail.BASIC) }
     var includeDevice by rememberSaveable { mutableStateOf(true) }
     var includeEvents by rememberSaveable { mutableStateOf(true) }
     var includeSettings by rememberSaveable { mutableStateOf(false) }
+    var includeNetworkDiag by rememberSaveable { mutableStateOf(true) }
     var redact by rememberSaveable { mutableStateOf(true) }
+    val isPersian = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val connected = status.stage !in setOf(EngineStage.IDLE, EngineStage.ERROR)
 
     val shown = remember(entries, detail) {
         if (detail == LogDetail.VERBOSE) entries else entries.filter { it.level != LogLevel.DEBUG }
     }
-    val report = remember(shown, includeDevice, includeEvents, includeSettings, redact, nativeVersion) {
-        buildReport(settings, nativeVersion, shown, includeDevice, includeEvents, includeSettings, redact)
+    val report = remember(
+        shown, includeDevice, includeEvents, includeSettings, includeNetworkDiag, redact,
+        nativeVersion, diagState.summary, isPersian,
+    ) {
+        buildReport(
+            settings = settings,
+            nativeVersion = nativeVersion,
+            entries = shown,
+            includeDevice = includeDevice,
+            includeEvents = includeEvents,
+            includeSettings = includeSettings,
+            redact = redact,
+            networkDiag = if (includeNetworkDiag) diagState.summary else null,
+            isPersian = isPersian,
+        )
     }
 
     ScreenColumn {
         if (onBack != null) CrumbBar(stringResource(R.string.home_logs_title), onBack = onBack)
         PageTitle(stringResource(R.string.home_logs_title), stringResource(R.string.if_something_is_broken_send_this_to))
+
+        if (diagState.available) {
+            NetworkDiagnosisCard(
+                diagState = diagState,
+                connected = connected,
+                isPersian = isPersian,
+                redact = redact,
+                onSetRegion = onSetDiagRegion,
+                onSetQuickOnly = onSetDiagQuickOnly,
+                onRun = { onRunNetworkDiag(redact) },
+                onCancel = onCancelNetworkDiag,
+                onApplyRecommendations = onApplyDiagRecommendations,
+                onExportHtml = { path -> onShareHtmlReport(path) },
+            )
+            Spacer(Modifier.height(12.dp))
+        }
 
         AetherCard {
             CardHead(stringResource(R.string.detail_level), stringResource(R.string.turn_verbose_on_reproduce_the_problem_then))
@@ -2751,6 +2822,14 @@ fun DiagnosticsScreen(
             CheckRow(stringResource(R.string.connection_log), stringResource(R.string.the_events_listed_above), includeEvents) { includeEvents = it }
             Divider()
             CheckRow(stringResource(R.string.your_settings), stringResource(R.string.profile_transport_coverage_and_port), includeSettings) { includeSettings = it }
+            if (diagState.summary != null) {
+                Divider()
+                CheckRow(
+                    stringResource(R.string.net_diag_include_in_report),
+                    stringResource(R.string.net_diag_include_subtitle),
+                    includeNetworkDiag,
+                ) { includeNetworkDiag = it }
+            }
             Divider()
             ToggleSettingRow(
                 title = stringResource(R.string.hide_ip_addresses),
@@ -2799,6 +2878,216 @@ fun DiagnosticsScreen(
         Spacer(Modifier.height(12.dp))
         OutlineButton(text = stringResource(R.string.clear_log), modifier = Modifier.fillMaxWidth(), onClick = onClear)
         Note(stringResource(R.string.reports_are_only_used_to_fix_problems))
+    }
+}
+
+@Composable
+private fun NetworkDiagnosisCard(
+    diagState: NetworkDiagUiState,
+    connected: Boolean,
+    isPersian: Boolean,
+    redact: Boolean,
+    onSetRegion: (DiagRegion) -> Unit,
+    onSetQuickOnly: (Boolean) -> Unit,
+    onRun: () -> Unit,
+    onCancel: () -> Unit,
+    onApplyRecommendations: () -> Unit,
+    onExportHtml: (String) -> Unit,
+) {
+    val colors = AetherTheme.colors
+    AetherCard {
+        CardHead(
+            stringResource(R.string.net_diag_title),
+            stringResource(R.string.net_diag_subtitle),
+        )
+        Column(
+            Modifier.padding(horizontal = 15.dp, vertical = 11.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            SegGroup(
+                options = DiagRegion.entries,
+                selected = diagState.region,
+                label = {
+                    stringResource(
+                        if (it == DiagRegion.IR) R.string.net_diag_region_ir else R.string.net_diag_region_global,
+                    )
+                },
+                onSelect = onSetRegion,
+            )
+            SegGroup(
+                options = listOf(true, false),
+                selected = diagState.quickOnly,
+                label = {
+                    stringResource(
+                        if (it) R.string.net_diag_mode_quick else R.string.net_diag_mode_full,
+                    )
+                },
+                onSelect = onSetQuickOnly,
+            )
+            if (connected) {
+                Text(
+                    stringResource(R.string.net_diag_disconnect_first),
+                    style = AetherTheme.type.Small,
+                    color = colors.signalWorking,
+                )
+            }
+            if (diagState.running) {
+                val fraction = (diagState.percent.coerceIn(0, 100) / 100f)
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Box(
+                        Modifier
+                            .fillMaxWidth()
+                            .height(6.dp)
+                            .clip(RoundedCornerShape(3.dp))
+                            .background(colors.ink1),
+                    ) {
+                        Box(
+                            Modifier
+                                .fillMaxWidth(fraction)
+                                .height(6.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(colors.brand),
+                        )
+                    }
+                    Text(
+                        buildString {
+                            append("${diagState.percent}%")
+                            if (diagState.detail.isNotBlank()) append(" · ${diagState.detail}")
+                        },
+                        style = AetherTheme.type.LogLine,
+                        color = colors.text2,
+                    )
+                }
+                OutlineButton(
+                    text = stringResource(
+                        if (diagState.cancelling) R.string.net_diag_cancelling else R.string.net_diag_cancel,
+                    ),
+                    modifier = Modifier.fillMaxWidth(),
+                    enabled = !diagState.cancelling,
+                    onClick = onCancel,
+                )
+            } else {
+                PrimaryButton(
+                    text = stringResource(R.string.net_diag_run),
+                    icon = AetherIcons.Pulse,
+                    modifier = Modifier.fillMaxWidth().testTag("run-network-diag-button"),
+                    enabled = !connected,
+                    onClick = onRun,
+                )
+            }
+            diagState.error?.let { err ->
+                Text(err, style = AetherTheme.type.Small, color = colors.signalFailed)
+            }
+            diagState.appliedMessage?.let { msg ->
+                Text(msg, style = AetherTheme.type.Small, color = colors.brand)
+            }
+            diagState.summary?.let { summary ->
+                Divider()
+                val scoreColor = when {
+                    summary.healthScore >= 70 -> colors.brand
+                    summary.healthScore >= 40 -> colors.signalWorking
+                    else -> colors.signalFailed
+                }
+                val headline = if (isPersian) {
+                    summary.headlineFa.ifBlank { summary.headlineEn }
+                } else {
+                    summary.headlineEn.ifBlank { summary.headlineFa }
+                }
+                Text(
+                    stringResource(R.string.net_diag_score, summary.healthScore, summary.censorshipSeverity),
+                    style = AetherTheme.type.Data,
+                    color = scoreColor,
+                )
+                if (headline.isNotBlank()) {
+                    Text(headline, style = AetherTheme.type.Small, color = colors.text)
+                }
+                val flags = buildList {
+                    if (summary.dnsSpoofed) add(stringResource(R.string.net_diag_flag_dns_spoof) to false)
+                    if (summary.quicBlocked) add(stringResource(R.string.net_diag_flag_quic_blocked) to false)
+                    if (summary.antiFragTrapDetected) add(stringResource(R.string.net_diag_flag_antifrag) to false)
+                    else if (summary.sniResetConfirmed) add(stringResource(R.string.net_diag_flag_sni_rst) to false)
+                    if (summary.bareIpDohWorks) add(stringResource(R.string.net_diag_flag_doh_ok) to true)
+                }
+                if (flags.isNotEmpty()) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        flags.chunked(2).forEach { pair ->
+                            Row(
+                                Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            ) {
+                                pair.forEach { (label, ok) ->
+                                    Box(
+                                        Modifier
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(colors.ink1)
+                                            .border(1.dp, if (ok) colors.brand else colors.line, RoundedCornerShape(8.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            label,
+                                            style = AetherTheme.type.LogLine,
+                                            color = if (ok) colors.brand else colors.signalWorking,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (summary.domesticMbps > 0 || summary.internationalMbps > 0) {
+                    Text(
+                        stringResource(
+                            R.string.net_diag_speed_domestic,
+                            "%.2f".format(summary.domesticMbps),
+                            "%.1f".format(summary.domesticPingMs),
+                        ),
+                        style = AetherTheme.type.LogLine,
+                        color = colors.text2,
+                    )
+                    Text(
+                        stringResource(
+                            R.string.net_diag_speed_international,
+                            "%.2f".format(summary.internationalMbps),
+                            "%.1f".format(summary.foreignPingMs),
+                        ),
+                        style = AetherTheme.type.LogLine,
+                        color = colors.text2,
+                    )
+                }
+                val findings = if (isPersian) {
+                    summary.findingsFa.ifEmpty { summary.findingsEn }
+                } else {
+                    summary.findingsEn.ifEmpty { summary.findingsFa }
+                }
+                findings.take(4).forEach { finding ->
+                    Text("• $finding", style = AetherTheme.type.Small, color = colors.text2)
+                }
+                val canApply = summary.suggestsHeaderSplit() || summary.suggestsRecordSplit() ||
+                    summary.suggestedEchDns() != null
+                if (canApply) {
+                    OutlineButton(
+                        text = stringResource(R.string.net_diag_apply_recommended),
+                        modifier = Modifier.fillMaxWidth().testTag("apply-network-diag-button"),
+                        onClick = onApplyRecommendations,
+                    )
+                }
+                diagState.htmlPath?.let { path ->
+                    OutlineButton(
+                        text = stringResource(R.string.net_diag_export_html),
+                        icon = AetherIcons.Send,
+                        modifier = Modifier.fillMaxWidth().testTag("export-html-diag-button"),
+                        onClick = { onExportHtml(path) },
+                    )
+                }
+            }
+            if (redact) {
+                Text(
+                    stringResource(R.string.hide_ip_addresses),
+                    style = AetherTheme.type.LogLine,
+                    color = colors.text3,
+                )
+            }
+        }
     }
 }
 
@@ -2867,7 +3156,7 @@ private val IPV6 = Regex("""\[[0-9a-fA-F:]+](:\d+)?""")
 private fun redactAddresses(line: String): String =
     IPV6.replace(IPV4.replace(line, "0.0.0.0:port"), "[ipv6]:port")
 
-private fun buildReport(
+internal fun buildReport(
     settings: AppSettings,
     nativeVersion: String?,
     entries: List<LogEntry>,
@@ -2875,6 +3164,8 @@ private fun buildReport(
     includeEvents: Boolean,
     includeSettings: Boolean,
     redact: Boolean,
+    networkDiag: NetworkDiagSummary? = null,
+    isPersian: Boolean = false,
 ): String = buildString {
     appendLine("app ${com.whitedns.whiteaesther.BuildConfig.VERSION_NAME} (${com.whitedns.whiteaesther.BuildConfig.VERSION_CODE})")
     appendLine("engine ${nativeVersion ?: "unavailable"}")
@@ -2885,6 +3176,11 @@ private fun buildReport(
                 "scan=${settings.scanStrategy.wireName} coverage=${settings.mode.wireName} " +
                 "noize=${settings.noizeProfile} bind=${settings.proxyBindLabel()} lanAuth=${settings.lanCredentialsUsable()} addresses=${settings.addresses.wireName}",
         )
+    }
+    if (networkDiag != null) {
+        appendLine()
+        val block = networkDiag.formatForReport(isPersian)
+        appendLine(if (redact) redactAddresses(block) else block)
     }
     if (includeEvents) {
         appendLine()

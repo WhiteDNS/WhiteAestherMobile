@@ -1,5 +1,11 @@
 package com.whitedns.whiteaesther
 
+import com.whitedns.whiteaesther.data.AetherProfile
+import com.whitedns.whiteaesther.data.AetherProfileChange
+import com.whitedns.whiteaesther.data.AetherProfileImport
+import com.whitedns.whiteaesther.data.AetherProfileLibrary
+import com.whitedns.whiteaesther.data.AetherSubscription
+
 import android.app.Application
 import android.os.FileObserver
 import androidx.annotation.StringRes
@@ -9,7 +15,10 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.whitedns.whiteaesther.core.ChainController
 import com.whitedns.whiteaesther.core.ChainNode
+import com.whitedns.whiteaesther.core.DiagRegion
 import com.whitedns.whiteaesther.core.EndpointDiscovery
+import com.whitedns.whiteaesther.core.NetworkDiagSummary
+import com.whitedns.whiteaesther.core.NetworkDiagnostics
 import com.whitedns.whiteaesther.core.NativeEndpointDiscovery
 import com.whitedns.whiteaesther.core.DiscoveryStage
 import com.whitedns.whiteaesther.core.DiscoveryUpdate
@@ -29,6 +38,7 @@ import com.whitedns.whiteaesther.data.EndpointMode
 import com.whitedns.whiteaesther.data.ScanStrategy
 import com.whitedns.whiteaesther.data.EngineMode
 import com.whitedns.whiteaesther.data.TorBridge
+import com.whitedns.whiteaesther.data.TlsFragmentMode
 import com.whitedns.whiteaesther.data.TunnelProtocol
 import com.whitedns.whiteaesther.data.SettingsRepository
 import com.whitedns.whiteaesther.data.AutoPlanner
@@ -65,6 +75,21 @@ data class BridgeMessage(val text: String, val isError: Boolean)
 
 /** Something to tell the user about their identity, after an export or import. */
 data class IdentityMessage(val text: String, val isError: Boolean = false)
+
+data class NetworkDiagUiState(
+    val available: Boolean = false,
+    val running: Boolean = false,
+    val cancelling: Boolean = false,
+    val region: DiagRegion = DiagRegion.IR,
+    val quickOnly: Boolean = true,
+    val stage: String = "",
+    val percent: Int = 0,
+    val detail: String = "",
+    val summary: NetworkDiagSummary? = null,
+    val htmlPath: String? = null,
+    val error: String? = null,
+    val appliedMessage: String? = null,
+)
 
 enum class EndpointOperation {
     SCANNING,
@@ -165,6 +190,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     val engineStatus = EngineStatusStore.status
     private val mutableEndpointScannerState = MutableStateFlow(EndpointScannerState())
     val endpointScannerState = mutableEndpointScannerState.asStateFlow()
+    private val mutableNetworkDiagState = MutableStateFlow(
+        NetworkDiagUiState(available = NetworkDiagnostics.isAvailable()),
+    )
+    val networkDiagState = mutableNetworkDiagState.asStateFlow()
+    private var networkDiagJob: Job? = null
     private var updateJob: Job? = null
     private var endpointJob: Job? = null
     private var endpointDiscovery: EndpointDiscovery? = null
@@ -538,11 +568,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pendingRestart: Job? = null
 
-    fun save(settings: AppSettings) {
+    val aetherProfiles = repository.aetherProfiles.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5_000), AetherProfileLibrary(),
+    )
+
+    suspend fun importAetherProfiles(input: String?): AetherProfileImport = withContext(Dispatchers.IO) {
+        val value = input?.trim() ?: requireNotNull(repository.aetherSubscriptionUrl())
+        val source = value.takeIf { it.startsWith("https://", ignoreCase = true) }
+        val imported = if (source == null) {
+            AetherProfileImport(listOf(requireNotNull(AetherProfile.parse(value))), 0)
+        } else {
+            AetherSubscription.fetch(source)
+        }
+        repository.importAetherProfiles(imported.profiles, source)
+        imported
+    }
+
+    suspend fun changeAetherProfile(change: AetherProfileChange) {
+        if (repository.changeAetherProfile(change)) restartAfterAetherProfileChange()
+    }
+
+    private suspend fun restartAfterAetherProfileChange() {
+        pendingRestart?.cancel()
+        if (sessionRunning()) restartWith(repository.settings.first().forConnection())
+    }
+
+    fun selectAetherProfile(profile: AetherProfile?) {
+        viewModelScope.launch {
+            if (repository.settings.first().aetherProfile == profile) return@launch
+            repository.selectAetherProfile(profile)
+            restartAfterAetherProfileChange()
+        }
+    }
+
+    fun save(settings: AppSettings) = save(settings, clearProfile = false)
+
+    fun selectManualMethod(settings: AppSettings) = save(settings, clearProfile = true)
+
+    private fun save(settings: AppSettings, clearProfile: Boolean) {
         viewModelScope.launch {
             val previous = repository.settings.first()
-            repository.save(settings)
-            if (!settings.connectionChoiceChanged(previous) || !sessionRunning()) return@launch
+            repository.save(settings, clearAetherProfile = clearProfile)
+            val profileCleared = clearProfile && previous.aetherProfile != null
+            if ((!profileCleared && !settings.connectionChoiceChanged(previous)) || !sessionRunning()) return@launch
             // The rule fields save on every keystroke. A reconnect per letter
             // would drop the connection over and over while someone types, so a
             // change to the rules alone waits for the typing to stop.
@@ -551,8 +619,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).connectionChoiceChanged(settings)
             pendingRestart?.cancel()
             pendingRestart = viewModelScope.launch {
-                if (rulesOnly) delay(RULE_EDIT_SETTLE_MS)
-                val latest = repository.settings.first()
+                if (rulesOnly && !profileCleared) delay(RULE_EDIT_SETTLE_MS)
+                val latest = repository.settings.first().forConnection()
                 if (sessionRunning()) restartWith(latest)
             }
         }
@@ -1082,11 +1150,142 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return true
     }
 
+    fun setNetworkDiagRegion(region: DiagRegion) {
+        mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(region = region)
+    }
+
+    fun setNetworkDiagQuickOnly(quickOnly: Boolean) {
+        mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(quickOnly = quickOnly)
+    }
+
+    fun startNetworkDiagnostics(redactIp: Boolean) {
+        val current = mutableNetworkDiagState.value
+        if (!current.available || current.running) return
+        if (EngineStatusStore.status.value.stage !in setOf(EngineStage.IDLE, EngineStage.ERROR)) {
+            mutableNetworkDiagState.value = current.copy(
+                error = say(R.string.net_diag_disconnect_first),
+                appliedMessage = null,
+            )
+            return
+        }
+        val tag = AppLocale.current(getApplication())
+        val lang = if (tag == "fa" || (tag.isEmpty() && java.util.Locale.getDefault().language == "fa")) "fa" else "en"
+        mutableNetworkDiagState.value = current.copy(
+            running = true,
+            cancelling = false,
+            stage = "starting",
+            percent = 2,
+            detail = "",
+            error = null,
+            appliedMessage = null,
+            summary = null,
+            htmlPath = null,
+        )
+        networkDiagJob?.cancel()
+        networkDiagJob = viewModelScope.launch {
+            val started = withContext(Dispatchers.IO) {
+                NetworkDiagnostics.startFullDiag(
+                    context = getApplication(),
+                    region = current.region,
+                    quick = current.quickOnly,
+                    skipSpeedtest = current.quickOnly,
+                    redactIp = redactIp,
+                    lang = lang,
+                    useSocketProtector = false,
+                )
+            }
+            val runId = started.getOrElse { err ->
+                mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(
+                    running = false,
+                    cancelling = false,
+                    error = say(R.string.net_diag_failed, err.message ?: "unknown"),
+                )
+                return@launch
+            }
+            while (true) {
+                delay(350L)
+                val polled = withContext(Dispatchers.IO) { NetworkDiagnostics.pollDiag() }
+                    .getOrElse { err ->
+                        mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(
+                            running = false,
+                            cancelling = false,
+                            error = say(R.string.net_diag_failed, err.message ?: "unknown"),
+                        )
+                        return@launch
+                    }
+                if (polled.runId != 0L && runId != 0L && polled.runId != runId) continue
+                mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(
+                    running = polled.running,
+                    cancelling = if (polled.done) false else mutableNetworkDiagState.value.cancelling,
+                    stage = polled.stage,
+                    percent = polled.percent,
+                    detail = polled.detail,
+                    summary = polled.summary ?: mutableNetworkDiagState.value.summary,
+                    htmlPath = polled.htmlPath ?: mutableNetworkDiagState.value.htmlPath,
+                    error = if (polled.done && polled.error != null && polled.stage != "cancelled") {
+                        say(R.string.net_diag_failed, polled.error)
+                    } else null,
+                )
+                if (polled.done || !polled.running) break
+            }
+        }
+    }
+
+    fun cancelNetworkDiagnostics() {
+        val current = mutableNetworkDiagState.value
+        if (!current.running) return
+        mutableNetworkDiagState.value = current.copy(cancelling = true)
+        viewModelScope.launch(Dispatchers.IO) {
+            NetworkDiagnostics.cancelDiag()
+        }
+    }
+
+    fun applyRecommendedDiagnosticsSettings() {
+        val summary = mutableNetworkDiagState.value.summary ?: return
+        val current = settings.value
+        var updated = current
+        if (summary.suggestsHeaderSplit()) {
+            updated = updated.copy(
+                fragmentTls = true,
+                tlsOptions = updated.tlsOptions.copy(fragmentMode = TlsFragmentMode.HEADER_SPLIT),
+            )
+        } else if (summary.suggestsRecordSplit()) {
+            updated = updated.copy(
+                fragmentTls = true,
+                tlsOptions = updated.tlsOptions.copy(fragmentMode = TlsFragmentMode.RECORDS),
+            )
+        }
+        summary.suggestedEchDns()?.let { echDns ->
+            updated = updated.copy(
+                tlsOptions = updated.tlsOptions.copy(echDns = echDns),
+            )
+        }
+        if (updated != current) {
+            save(updated)
+            mutableNetworkDiagState.value = mutableNetworkDiagState.value.copy(
+                appliedMessage = say(R.string.net_diag_applied),
+            )
+        }
+    }
+
+    fun clearNetworkDiagnostics() {
+        if (mutableNetworkDiagState.value.running) return
+        mutableNetworkDiagState.value = NetworkDiagUiState(
+            available = NetworkDiagnostics.isAvailable(),
+            region = mutableNetworkDiagState.value.region,
+            quickOnly = mutableNetworkDiagState.value.quickOnly,
+        )
+    }
+
     override fun onCleared() {
         runCatching { regionWatch.stopWatching() }
         endpointDiscovery?.cancel()
         NativeAetherBridge.cancelScan()
         endpointJob?.cancel()
+        if (mutableNetworkDiagState.value.running) {
+            NetworkDiagnostics.cancelDiag()
+        }
+        networkDiagJob?.cancel()
         chainJob?.cancel()
         super.onCleared()
     }

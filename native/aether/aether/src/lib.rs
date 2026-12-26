@@ -4,6 +4,15 @@ pub mod aethernoize;
 pub mod api;
 pub mod apifront;
 pub mod bridges;
+mod carrier;
+#[path = "modes/endpoints.rs"]
+mod endpoints;
+use endpoints::{
+    mim_endpoints_from_env, parse_endpoint, wiw_endpoints_from_env, wiw_endpoints_with_fallback,
+    WG_EXAMPLE_PORT,
+};
+#[cfg(test)]
+use endpoints::{mim_endpoints_of, parse_endpoint_list, wiw_endpoints_of};
 pub mod cli;
 pub mod config;
 pub mod consts;
@@ -17,20 +26,26 @@ pub mod error;
 // we do not ship.
 pub mod exitloc;
 pub mod fragment;
+pub mod handoff;
 mod hello_shape;
 pub mod https;
 pub mod identity;
 pub mod lastconn;
 pub mod masque;
 pub mod masque_h2;
+pub mod nat64;
 pub mod netstack;
 pub mod noize;
 pub mod oob;
+pub mod opener;
 pub mod prober;
 pub mod psiphon;
 pub mod quic;
+mod relay;
 pub mod routing;
 pub mod scan;
+pub mod settings;
+pub mod sni;
 pub mod stats;
 // Ours: the VpnService callback that keeps a socket out of the tunnel.
 pub mod sniff;
@@ -118,9 +133,36 @@ pub async fn run() -> Result<()> {
     run_with(std::env::args().skip(1).collect()).await
 }
 
+fn proxy_listen(raw: Option<&str>) -> Result<SocketAddr> {
+    match raw.map(str::trim).filter(|value| !value.is_empty()) {
+        None => Ok("127.0.0.1:1819".parse().unwrap()),
+        Some(value) => value
+            .parse()
+            .map_err(|_| AetherError::Other(format!("invalid SOCKS listen address: {value}"))),
+    }
+}
+
+#[test]
+fn malformed_proxy_bind_does_not_start_a_listener_at_the_default_address() {
+    assert_eq!(proxy_listen(None).unwrap().to_string(), "127.0.0.1:1819");
+    assert_eq!(
+        proxy_listen(Some(" [::1]:1819 ")).unwrap().to_string(),
+        "[::1]:1819"
+    );
+    assert!(proxy_listen(Some("127.0.0.1:wrong")).is_err());
+}
+
 pub async fn run_with(args: Vec<String>) -> Result<()> {
     if cli::parse_args(args)? == cli::Parsed::Done {
         return Ok(());
+    }
+    handoff::validate_current()?;
+    let tor_mode = tor::mode();
+    let psiphon_mode = psiphon::mode();
+    if tor_mode == tor::Mode::Reverse && psiphon_mode == psiphon::Mode::Reverse {
+        return Err(AetherError::Other(
+            "only one carrier can carry the outer tunnel".into(),
+        ));
     }
 
     let level = std::env::var("AETHER_LOG_LEVEL")
@@ -141,10 +183,7 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     install_netstack_panic_guard();
 
-    let listen: SocketAddr = std::env::var("AETHER_SOCKS")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or_else(|| "127.0.0.1:1819".parse().unwrap());
+    let listen = proxy_listen(std::env::var("AETHER_SOCKS").ok().as_deref())?;
 
     drop(socks::bind_listener("socks5", listen).await?);
     drop(bind_http_proxy().await?);
@@ -153,6 +192,9 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
 
     if tor::mode() == tor::Mode::Only {
         return tor::run_only(listen, tor::state_dir(&base_config)).await;
+    }
+    if psiphon_mode == psiphon::Mode::Only {
+        return psiphon::run_only(listen, psiphon::state_dir(&base_config)).await;
     }
 
     // A malformed address is worth reporting before an account is provisioned.
@@ -172,8 +214,14 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         Err(_) => select_protocol(&base_config).await,
     };
 
+    handoff::validate_current()?;
+    handoff::check_protocol(protocol)?;
+
     if tor::mode() == tor::Mode::Only {
         return tor::run_only(listen, tor::state_dir(&base_config)).await;
+    }
+    if psiphon_mode == psiphon::Mode::Only {
+        return psiphon::run_only(listen, psiphon::state_dir(&base_config)).await;
     }
 
     if protocol != Protocol::WarpInWarp && !pinned_wiw.is_empty() {
@@ -190,207 +238,150 @@ pub async fn run_with(args: Vec<String>) -> Result<()> {
         );
     }
 
-    match tor::mode() {
-        tor::Mode::Chain => {
-            let through = listen;
-            let state = tor::state_dir(&base_config);
-            tokio::spawn(async move {
-                if let Err(e) = tor::run_chain(through, state).await {
-                    log::error!("[-] tor: {e}");
+    let mut carriers = TaskGuard(Vec::new());
+    let (end, ended) = tokio::sync::mpsc::unbounded_channel();
+    if tor::mode() == tor::Mode::Chain {
+        let chain = tokio::spawn(tor::run_chain(listen, tor::state_dir(&base_config)));
+        carrier::watch_chain(
+            "tor",
+            carrier::INSIDE_THE_TUNNEL,
+            chain,
+            end.clone(),
+            &mut carriers,
+        );
+    }
+    if psiphon_mode == psiphon::Mode::Chain {
+        let chain = tokio::spawn(psiphon::run_chain(listen, psiphon::state_dir(&base_config)));
+        carrier::watch_chain(
+            "psiphon",
+            carrier::INSIDE_THE_TUNNEL,
+            chain,
+            end.clone(),
+            &mut carriers,
+        );
+    }
+    let reverse = if tor::mode() == tor::Mode::Reverse {
+        Some("tor")
+    } else if psiphon_mode == psiphon::Mode::Reverse {
+        Some("psiphon")
+    } else {
+        None
+    };
+    if let Some(name) = reverse {
+        if matches!(protocol, Protocol::WireGuard | Protocol::WarpInWarp) {
+            return Err(AetherError::Other(format!(
+                "{name} cannot carry {}; choose an HTTP/2 MASQUE carrier",
+                protocol.label()
+            )));
+        }
+        let socks = if name == "tor" {
+            tor::start_reverse(tor::state_dir(&base_config)).await?
+        } else {
+            psiphon::start_reverse(psiphon::state_dir(&base_config)).await?
+        };
+        std::env::set_var("AETHER_UPSTREAM", carrier::carrier_upstream(name, socks)?);
+        std::env::set_var("AETHER_MASQUE_HTTP2", "1");
+        log::info!("[+] the tunnel is dialled through {name} on the http/2 carrier");
+    }
+    drop(end);
+
+    carrier::until_core_end(
+        async {
+            match protocol {
+                Protocol::Masque => {
+                    select_masque_transport().await;
+                    let site = identity_site(&base_config, identity::Slot::Masque);
+                    let config_path = site.path.clone();
+                    let identity = load_or_provision_masque(&site).await?;
+                    log::info!(
+                        "[+] identity ready: device={} ipv4={} ipv6={}",
+                        identity.device_id,
+                        identity.ipv4,
+                        identity.ipv6
+                    );
+                    let ech = attempt_ech().await?;
+                    let lastconn_path = lastconn_path(&config_path);
+                    run_masque(identity, ech, listen, lastconn_path).await
                 }
-            });
-        }
-        tor::Mode::Reverse => {
-            if matches!(protocol, Protocol::WireGuard | Protocol::WarpInWarp) {
-                return Err(AetherError::Other(format!(
-                    "tor carries tcp only and warp's wireguard endpoints answer on udp alone, so \
-                     {} can never be reached through tor; use --masque, which this mode runs over \
-                     http/2, or put tor inside the tunnel instead with --tor",
-                    protocol.label()
-                )));
+                Protocol::WireGuardOverMasque => {
+                    select_masque_transport().await;
+                    let mut embedded = EmbeddedConfig {
+                        config_path: base_config,
+                        listen,
+                        peer: env_value("AETHER_PEER")
+                            .map(|p| parse_endpoint(&p))
+                            .transpose()?,
+                        peer_fallback: true,
+                        scan_mode: env_value("AETHER_SCAN").unwrap_or_else(|| "balanced".into()),
+                        ip_scan: env_value("AETHER_IP").unwrap_or_else(|| "both".into()),
+                        protocol: "wg-over-masque".into(),
+                        access: socks::Access::default(),
+                    };
+                    let prepared = prepare_embedded(&embedded).await?;
+                    embedded.peer = Some(prepared.peer);
+                    run_embedded(embedded, EmbeddedEndpoint::Socks, None).await
+                }
+                Protocol::WireGuard => {
+                    let site = identity_site(&base_config, identity::Slot::Wireguard);
+                    let config_path = site.path.clone();
+                    let identity = load_or_provision_warp(&site).await?;
+                    log::info!(
+                        "[+] identity ready: device={} ipv4={} ipv6={}",
+                        identity.device_id,
+                        identity.ipv4,
+                        identity.ipv6
+                    );
+
+                    let lastconn_path = lastconn_path(&config_path);
+                    run_wireguard(identity, listen, lastconn_path).await
+                }
+                Protocol::WarpInWarp => {
+                    let primary = load_or_provision_warp(&identity_site(
+                        &base_config,
+                        identity::Slot::Wireguard,
+                    ))
+                    .await?;
+                    let secondary = load_or_provision_warp(&identity_site(
+                        &base_config,
+                        identity::Slot::WireguardInner,
+                    ))
+                    .await?;
+                    log::info!(
+                        "[+] outer device={} ipv4={} | inner device={} ipv4={}",
+                        primary.device_id,
+                        primary.ipv4,
+                        secondary.device_id,
+                        secondary.ipv4
+                    );
+                    run_gool(primary, secondary, listen).await
+                }
+                Protocol::MasqueInMasque => {
+                    select_masque_transport().await;
+                    let primary = load_or_provision_masque(&identity_site(
+                        &base_config,
+                        identity::Slot::Masque,
+                    ))
+                    .await?;
+                    let secondary = load_or_provision_masque(&identity_site(
+                        &base_config,
+                        identity::Slot::MasqueInner,
+                    ))
+                    .await?;
+                    log::info!(
+                        "[+] outer device={} ipv4={} | inner device={} ipv4={}",
+                        primary.device_id,
+                        primary.ipv4,
+                        secondary.device_id,
+                        secondary.ipv4
+                    );
+                    let ech = attempt_ech().await?;
+                    run_mim(primary, secondary, ech, listen).await
+                }
             }
-
-            let socks = tor::start_reverse(tor::state_dir(&base_config)).await?;
-            std::env::set_var("AETHER_UPSTREAM", format!("socks5://{socks}"));
-            std::env::set_var("AETHER_MASQUE_HTTP2", "1");
-            log::info!("[+] the tunnel is dialled through tor on the http/2 carrier");
-        }
-        tor::Mode::Only | tor::Mode::Off => {}
-    }
-
-    match protocol {
-        Protocol::Masque => {
-            select_masque_transport().await;
-            let site = identity_site(&base_config, identity::Slot::Masque);
-            let config_path = site.path.clone();
-            let identity = load_or_provision_masque(&site).await?;
-            log::info!(
-                "[+] identity ready: device={} ipv4={} ipv6={}",
-                identity.device_id,
-                identity.ipv4,
-                identity.ipv6
-            );
-            let ech = attempt_ech().await?;
-            let lastconn_path = lastconn_path(&config_path);
-            run_masque(identity, ech, listen, lastconn_path).await
-        }
-        Protocol::WireGuardOverMasque => {
-            select_masque_transport().await;
-            let mut embedded = EmbeddedConfig {
-                config_path: base_config,
-                listen,
-                peer: env_value("AETHER_PEER")
-                    .map(|p| parse_endpoint(&p))
-                    .transpose()?,
-                peer_fallback: true,
-                scan_mode: env_value("AETHER_SCAN").unwrap_or_else(|| "balanced".into()),
-                ip_scan: env_value("AETHER_IP").unwrap_or_else(|| "both".into()),
-                protocol: "wg-over-masque".into(),
-                access: socks::Access::default(),
-            };
-            let prepared = prepare_embedded(&embedded).await?;
-            embedded.peer = Some(prepared.peer);
-            run_embedded(embedded, EmbeddedEndpoint::Socks, None).await
-        }
-        Protocol::WireGuard => {
-            let site = identity_site(&base_config, identity::Slot::Wireguard);
-            let config_path = site.path.clone();
-            let identity = load_or_provision_warp(&site).await?;
-            log::info!(
-                "[+] identity ready: device={} ipv4={} ipv6={}",
-                identity.device_id,
-                identity.ipv4,
-                identity.ipv6
-            );
-
-            let lastconn_path = lastconn_path(&config_path);
-            run_wireguard(identity, listen, lastconn_path).await
-        }
-        Protocol::WarpInWarp => {
-            let primary =
-                load_or_provision_warp(&identity_site(&base_config, identity::Slot::Wireguard))
-                    .await?;
-            let secondary = load_or_provision_warp(&identity_site(
-                &base_config,
-                identity::Slot::WireguardInner,
-            ))
-            .await?;
-            log::info!(
-                "[+] outer device={} ipv4={} | inner device={} ipv4={}",
-                primary.device_id,
-                primary.ipv4,
-                secondary.device_id,
-                secondary.ipv4
-            );
-            run_gool(primary, secondary, listen).await
-        }
-        Protocol::MasqueInMasque => {
-            select_masque_transport().await;
-            let primary =
-                load_or_provision_masque(&identity_site(&base_config, identity::Slot::Masque))
-                    .await?;
-            let secondary =
-                load_or_provision_masque(&identity_site(&base_config, identity::Slot::MasqueInner))
-                    .await?;
-            log::info!(
-                "[+] outer device={} ipv4={} | inner device={} ipv4={}",
-                primary.device_id,
-                primary.ipv4,
-                secondary.device_id,
-                secondary.ipv4
-            );
-            let ech = attempt_ech().await?;
-            run_mim(primary, secondary, ech, listen).await
-        }
-    }
-}
-
-/// The port Cloudflare's WireGuard edges usually answer on. It is only ever
-/// shown as an example: an endpoint has to carry its own port, because which
-/// port gets through is exactly what differs between one network and the next.
-const WG_EXAMPLE_PORT: u16 = 2408;
-
-/// The two hops of a warp-in-warp tunnel, as far as they were chosen by hand. A
-/// hop left as `None` is one the scan still has to find.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct WiwEndpoints {
-    outer: Option<SocketAddr>,
-    inner: Option<SocketAddr>,
-}
-
-impl WiwEndpoints {
-    fn is_empty(&self) -> bool {
-        self.outer.is_none() && self.inner.is_none()
-    }
-
-    /// The hops have to leave through different edges: sending the inner tunnel
-    /// back out of the address it already arrived on gains nothing, and
-    /// `run_warp_in_warp` refuses it.
-    fn checked(self) -> Result<Self> {
-        match (self.outer, self.inner) {
-            (Some(outer), Some(inner)) if outer.ip() == inner.ip() => {
-                Err(AetherError::Other(format!(
-                    "the two hops need separate edges, but both point at {}",
-                    outer.ip()
-                )))
-            }
-            _ => Ok(self),
-        }
-    }
-}
-
-/// Reads one endpoint. The port has to be written out: which port answers is
-/// the part that differs from network to network, so filling one in on
-/// somebody's behalf would only send them at an address nobody offered.
-fn parse_endpoint(raw: &str) -> Result<SocketAddr> {
-    let text = raw.trim();
-
-    if let Ok(peer) = text.parse::<SocketAddr>() {
-        return Ok(peer);
-    }
-
-    // An address with the port left off is the likely slip, so name what is
-    // missing rather than calling the whole thing unreadable.
-    let portless = text.parse::<IpAddr>().ok().or_else(|| {
-        text.strip_prefix('[')
-            .and_then(|rest| rest.strip_suffix(']'))
-            .and_then(|inner| inner.parse::<IpAddr>().ok())
-    });
-
-    if let Some(address) = portless {
-        return Err(AetherError::Other(format!(
-            "{text} carries no port, and the port is required; write it out, as in {}",
-            SocketAddr::new(address, WG_EXAMPLE_PORT)
-        )));
-    }
-
-    Err(AetherError::Other(format!(
-        "'{text}' is not an endpoint; write an address and a port together, \
-         such as 162.159.192.1:{WG_EXAMPLE_PORT}"
-    )))
-}
-
-/// Reads the one or two endpoints of a warp-in-warp pair, separated by commas,
-/// semicolons or spaces.
-fn parse_endpoint_list(raw: &str) -> Result<Vec<SocketAddr>> {
-    let mut peers = Vec::new();
-
-    for part in raw.split([',', ';', ' ']) {
-        if part.trim().is_empty() {
-            continue;
-        }
-        peers.push(parse_endpoint(part)?);
-    }
-
-    match peers.len() {
-        0 => Err(AetherError::Other(
-            "no endpoint was given; expected one or two addresses".to_string(),
-        )),
-        1 | 2 => Ok(peers),
-        found => Err(AetherError::Other(format!(
-            "warp-in-warp has two hops, but {found} addresses were given"
-        ))),
-    }
+        },
+        ended,
+    )
+    .await
 }
 
 fn env_value(key: &str) -> Option<String> {
@@ -400,6 +391,7 @@ fn env_value(key: &str) -> Option<String> {
         .filter(|value| !value.is_empty())
 }
 
+#[cfg(test)]
 /// True when the endpoints were deliberately left to the scan, so there is
 /// nothing left to ask about.
 fn wiw_scan_requested(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
@@ -410,89 +402,6 @@ fn wiw_scan_requested(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
         ),
         None => false,
     }
-}
-
-fn scan_keyword(value: &str) -> bool {
-    matches!(
-        value.to_lowercase().as_str(),
-        "auto" | "scan" | "none" | "off" | "0"
-    )
-}
-
-fn nested_endpoints_of(
-    lookup: &dyn Fn(&str) -> Option<String>,
-    list_key: &str,
-    outer_key: &str,
-    inner_key: &str,
-) -> Result<WiwEndpoints> {
-    let mut chosen = WiwEndpoints::default();
-
-    if let Some(list) = lookup(list_key) {
-        if !scan_keyword(&list) {
-            let peers = parse_endpoint_list(&list)?;
-            chosen.outer = peers.first().copied();
-            chosen.inner = peers.get(1).copied();
-        }
-    }
-
-    if let Some(value) = lookup(outer_key) {
-        chosen.outer = Some(parse_endpoint(&value)?);
-    }
-
-    if let Some(value) = lookup(inner_key) {
-        chosen.inner = Some(parse_endpoint(&value)?);
-    }
-
-    chosen.checked()
-}
-
-fn wiw_endpoints_of(lookup: &dyn Fn(&str) -> Option<String>) -> Result<WiwEndpoints> {
-    nested_endpoints_of(
-        lookup,
-        "AETHER_WIW_PEERS",
-        "AETHER_WIW_OUTER_PEER",
-        "AETHER_WIW_INNER_PEER",
-    )
-}
-
-fn wiw_endpoints_from_env() -> Result<WiwEndpoints> {
-    wiw_endpoints_of(&env_value)
-}
-
-fn mim_endpoints_of(lookup: &dyn Fn(&str) -> Option<String>) -> Result<WiwEndpoints> {
-    nested_endpoints_of(
-        lookup,
-        "AETHER_MIM_PEERS",
-        "AETHER_MIM_OUTER_PEER",
-        "AETHER_MIM_INNER_PEER",
-    )
-}
-
-fn mim_endpoints_from_env() -> Result<WiwEndpoints> {
-    mim_endpoints_of(&env_value)
-}
-
-/// `--peer` and `--wg-peer` are older than the warp-in-warp settings and the
-/// guides already pair them with `--gool`, so they still name the outer hop.
-fn wiw_endpoints_with_fallback(lookup: &dyn Fn(&str) -> Option<String>) -> Result<WiwEndpoints> {
-    let mut chosen = wiw_endpoints_of(lookup)?;
-
-    if chosen.outer.is_some() {
-        return Ok(chosen);
-    }
-
-    let forced = lookup("AETHER_WG_PEER").or_else(|| lookup("AETHER_PEER"));
-    let Some(forced) = forced else {
-        return Ok(chosen);
-    };
-
-    let peers = parse_endpoint_list(&forced)?;
-    chosen.outer = peers.first().copied();
-    if chosen.inner.is_none() {
-        chosen.inner = peers.get(1).copied();
-    }
-
-    chosen.checked()
 }
 
 pub const fn version() -> &'static str {
@@ -997,6 +906,27 @@ pub async fn provision_embedded(config: &EmbeddedConfig) -> Result<Vec<String>> 
 }
 
 pub async fn prepare_embedded(config: &EmbeddedConfig) -> Result<EmbeddedPrepared> {
+    prepare_embedded_route(config, false).await
+}
+
+/// Prepare an actual connection, whose live tunnel validates a pinned MASQUE peer.
+pub async fn prepare_embedded_connection(config: &EmbeddedConfig) -> Result<EmbeddedPrepared> {
+    prepare_embedded_route(config, true).await
+}
+
+fn pinned_masque_peer(config: &EmbeddedConfig) -> Option<SocketAddr> {
+    if config.peer_fallback || config.protocol() != Protocol::Masque {
+        return None;
+    }
+    config
+        .peer
+        .filter(|peer| peer_matches_ip_scan(*peer, &config.ip_scan))
+}
+
+async fn prepare_embedded_route(
+    config: &EmbeddedConfig,
+    for_connection: bool,
+) -> Result<EmbeddedPrepared> {
     tls::check_tls_options()?;
     quic::masque_sni()?;
     upstream::check_setting()?;
@@ -1039,7 +969,11 @@ pub async fn prepare_embedded(config: &EmbeddedConfig) -> Result<EmbeddedPrepare
     // costs exactly what preparing a single one does.
     let peer = match config.protocol() {
         Protocol::Masque | Protocol::MasqueInMasque | Protocol::WireGuardOverMasque => {
-            let peer = select_embedded_peer(&mut identity, config, &config_path).await?;
+            let pinned = for_connection.then(|| pinned_masque_peer(config)).flatten();
+            let peer = match pinned {
+                Some(peer) => peer,
+                None => select_embedded_peer(&mut identity, config, &config_path).await?,
+            };
             persist_masque_profile(&config.identity_site(), &identity).await?;
             peer
         }
@@ -1158,14 +1092,16 @@ async fn verify_wg_peer_mode(
         .map_err(|_| AetherError::Other("invalid ipv4".into()))?;
     if real_traffic {
         let (_, session) = wireguard::verify_endpoint_keep_session(
-            peer,
-            private_key,
-            peer_public,
-            identity.client_id,
-            ipv4,
-            profile,
+            &wireguard::Probe {
+                peer,
+                private_key,
+                peer_public,
+                client_id: identity.client_id,
+                local_ipv4: ipv4,
+                aethernoize: profile,
+                keepalive: None,
+            },
             std::time::Duration::from_secs(8),
-            None,
         )
         .await?;
         let params = tunnelping::WgPingParams {
@@ -1181,14 +1117,16 @@ async fn verify_wg_peer_mode(
         .await;
     }
     wireguard::verify_endpoint(
-        peer,
-        private_key,
-        peer_public,
-        identity.client_id,
-        ipv4,
-        profile,
+        &wireguard::Probe {
+            peer,
+            private_key,
+            peer_public,
+            client_id: identity.client_id,
+            local_ipv4: ipv4,
+            aethernoize: profile,
+            keepalive: None,
+        },
         std::time::Duration::from_secs(8),
-        None,
     )
     .await
 }
@@ -1767,14 +1705,16 @@ async fn run_wireguard_tunnel_embedded(
 
     log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane)...");
     let (_, session) = wireguard::verify_endpoint_keep_session(
-        peer,
-        private_key,
-        peer_public,
-        identity.client_id,
-        ipv4,
-        &aethernoize,
+        &wireguard::Probe {
+            peer,
+            private_key,
+            peer_public,
+            client_id: identity.client_id,
+            local_ipv4: ipv4,
+            aethernoize: &aethernoize,
+            keepalive: Some(wg_keepalive_secs()),
+        },
         wg_tunnel_validate_timeout(),
-        Some(wg_keepalive_secs()),
     )
     .await
     .map_err(|error| AetherError::Other(format!("tunnel failed validation: {error}")))?;
@@ -2211,7 +2151,7 @@ async fn run_masque_tunnel_embedded(
                 shape.datagram
             );
         }
-        tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+        tokio::spawn(handoff::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
     };
 
     let label = shape.label;
@@ -3434,6 +3374,9 @@ fn attempt_proof(transport: &str) -> lastconn::Proof {
         fingerprint: {
             let names = [
                 "AETHER_MASQUE_SNI",
+                "AETHER_OPENER",
+                "AETHER_QUIC_V2",
+                "AETHER_HANDSHAKE_VIA",
                 "AETHER_TLS13_CIPHERS",
                 "AETHER_TLS_KEY_SHARES",
                 "AETHER_ENABLE_GREASE_SIGALGS",
@@ -3596,7 +3539,7 @@ fn masque_startup_timeout() -> std::time::Duration {
         .filter(|&v| v > 0)
         .map(|v| v.min(86_400))
         .unwrap_or(30);
-    std::time::Duration::from_secs(secs)
+    handoff::startup_budget(std::time::Duration::from_secs(secs))
 }
 
 async fn hunt_masque_peer(
@@ -3633,7 +3576,11 @@ async fn masque_probe(
         ech_config_list: attempt_ech().await?.map(std::sync::Arc::from),
         noize: noize_config(),
         ports: prober::MASQUE_PORTS.to_vec(),
-        ip,
+        ip: if handoff::enabled() {
+            prober::IpScan::V4
+        } else {
+            ip
+        },
         local_ipv4: parse_local_v4(&identity.ipv4),
     })
 }
@@ -4074,7 +4021,7 @@ async fn establish_masque(
             "[+] [{label}] MASQUE transport: HTTP/3 (QUIC) to {peer} (inner mtu {mtu}, datagram {})",
             cfg.datagram_budget()
         );
-        tokio::spawn(quic::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
+        tokio::spawn(handoff::run(cfg, internals, Some(addr_tx), Some(ready_tx)))
     };
     guard.push(tunnel_task.abort_handle());
 
@@ -4843,14 +4790,16 @@ async fn hunt_wg_anchors(
     let stream =
         futures::stream::iter(probes.into_iter().map(|(peer, name, profile)| async move {
             let reached = match wireguard::verify_endpoint(
-                peer,
-                private_key,
-                peer_public,
-                identity.client_id,
-                local_ipv4,
-                profile,
+                &wireguard::Probe {
+                    peer,
+                    private_key,
+                    peer_public,
+                    client_id: identity.client_id,
+                    local_ipv4,
+                    aethernoize: profile,
+                    keepalive: None,
+                },
                 ANCHOR_PROBE_TIMEOUT,
-                None,
             )
             .await
             {
@@ -5023,14 +4972,16 @@ async fn run_wireguard(
             log::info!("[*] verifying the endpoint the organization assigned: {assigned}");
             for (name, profile) in &candidates {
                 match wireguard::verify_endpoint(
-                    assigned,
-                    private_key,
-                    peer_public,
-                    identity.client_id,
-                    ipv4,
-                    profile,
+                    &wireguard::Probe {
+                        peer: assigned,
+                        private_key,
+                        peer_public,
+                        client_id: identity.client_id,
+                        local_ipv4: ipv4,
+                        aethernoize: profile,
+                        keepalive: None,
+                    },
                     std::time::Duration::from_secs(8),
-                    None,
                 )
                 .await
                 {
@@ -5064,14 +5015,16 @@ async fn run_wireguard(
                         let profile = aethernoize::from_profile(&cached.profile);
                         log::info!("[*] verifying cached WireGuard endpoint {peer} before reuse");
                         match wireguard::verify_endpoint(
-                            peer,
-                            private_key,
-                            peer_public,
-                            identity.client_id,
-                            ipv4,
-                            &profile,
+                            &wireguard::Probe {
+                                peer,
+                                private_key,
+                                peer_public,
+                                client_id: identity.client_id,
+                                local_ipv4: ipv4,
+                                aethernoize: &profile,
+                                keepalive: None,
+                            },
                             std::time::Duration::from_secs(6),
-                            None,
                         )
                         .await
                         {
@@ -5132,14 +5085,16 @@ async fn run_wireguard(
                         "[*] retrying last known-good WireGuard endpoint {p} before rescanning"
                     );
                     match wireguard::verify_endpoint(
-                        *p,
-                        private_key,
-                        peer_public,
-                        identity.client_id,
-                        ipv4,
-                        profile,
+                        &wireguard::Probe {
+                            peer: *p,
+                            private_key,
+                            peer_public,
+                            client_id: identity.client_id,
+                            local_ipv4: ipv4,
+                            aethernoize: profile,
+                            keepalive: None,
+                        },
                         std::time::Duration::from_secs(6),
-                        None,
                     )
                     .await
                     {
@@ -5168,14 +5123,16 @@ async fn run_wireguard(
                                 "[*] testing forced peer {peer} with aethernoize profile '{name}'"
                             );
                             match wireguard::verify_endpoint(
-                                peer,
-                                private_key,
-                                peer_public,
-                                identity.client_id,
-                                ipv4,
-                                profile,
+                                &wireguard::Probe {
+                                    peer,
+                                    private_key,
+                                    peer_public,
+                                    client_id: identity.client_id,
+                                    local_ipv4: ipv4,
+                                    aethernoize: profile,
+                                    keepalive: None,
+                                },
                                 std::time::Duration::from_secs(10),
-                                None,
                             )
                             .await
                             {
@@ -5278,14 +5235,16 @@ async fn run_wireguard_tunnel(
 
     log::info!("[*] validating WireGuard tunnel with {peer} (handshake + data-plane) before exposing socks5...");
     let (_, session) = wireguard::verify_endpoint_keep_session(
-        peer,
-        private_key,
-        peer_public,
-        identity.client_id,
-        ipv4,
-        &aethernoize,
+        &wireguard::Probe {
+            peer,
+            private_key,
+            peer_public,
+            client_id: identity.client_id,
+            local_ipv4: ipv4,
+            aethernoize: &aethernoize,
+            keepalive: Some(wg_keepalive_secs()),
+        },
         wg_tunnel_validate_timeout(),
-        Some(wg_keepalive_secs()),
     )
     .await
     .map_err(|e| AetherError::Other(format!("tunnel failed validation: {e}")))?;
@@ -5430,14 +5389,16 @@ async fn establish_wg_channels(
 
     log::info!("[*] [{label}] validating WireGuard tunnel with {peer} (handshake + data-plane)...");
     let (_, session) = wireguard::verify_endpoint_keep_session(
-        peer,
-        private_key,
-        peer_public,
-        identity.client_id,
-        ipv4,
-        &profile,
+        &wireguard::Probe {
+            peer,
+            private_key,
+            peer_public,
+            client_id: identity.client_id,
+            local_ipv4: ipv4,
+            aethernoize: &profile,
+            keepalive: Some(keepalive),
+        },
         wg_tunnel_validate_timeout(),
-        Some(keepalive),
     )
     .await
     .map_err(|e| AetherError::Other(format!("[{label}] tunnel failed validation: {e}")))?;
@@ -5473,25 +5434,7 @@ async fn establish_wg_channels(
     })
 }
 
-struct TaskGuard(Vec<tokio::task::AbortHandle>);
-
-impl TaskGuard {
-    fn new() -> Self {
-        Self(Vec::new())
-    }
-
-    fn push(&mut self, handle: tokio::task::AbortHandle) {
-        self.0.push(handle);
-    }
-}
-
-impl Drop for TaskGuard {
-    fn drop(&mut self) {
-        for handle in self.0.drain(..) {
-            handle.abort();
-        }
-    }
-}
+use crate::relay::TaskGuard;
 
 async fn spawn_udp_forwarder(
     outer: &netstack::StackHandle,
@@ -5824,7 +5767,10 @@ impl Protocol {
 }
 
 async fn select_masque_transport() {
-    if std::env::var("AETHER_MASQUE_HTTP2").is_ok() || std::env::var("AETHER_PEER").is_ok() {
+    if handoff::enabled()
+        || std::env::var("AETHER_MASQUE_HTTP2").is_ok()
+        || std::env::var("AETHER_PEER").is_ok()
+    {
         return;
     }
 
@@ -5847,6 +5793,9 @@ fn scan_settings_from_env() -> (String, prober::IpScan) {
 }
 
 async fn select_ip_version() -> prober::IpScan {
+    if handoff::enabled() {
+        return prober::IpScan::V4;
+    }
     if let Ok(v) = std::env::var("AETHER_IP") {
         return prober::IpScan::parse(&v);
     }
@@ -6676,6 +6625,30 @@ device_id = \"dev-shared\"
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn only_a_strict_masque_peer_can_be_validated_on_the_live_connection() {
+        let peer = "192.0.2.1:443".parse().unwrap();
+        let mut config = EmbeddedConfig {
+            config_path: "aether.toml".into(),
+            protocol: "masque".into(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            peer: Some(peer),
+            peer_fallback: false,
+            scan_mode: "balanced".into(),
+            ip_scan: "v4".into(),
+            access: socks::Access::default(),
+        };
+        assert_eq!(pinned_masque_peer(&config), Some(peer));
+        config.peer_fallback = true;
+        assert_eq!(pinned_masque_peer(&config), None);
+        config.peer_fallback = false;
+        config.ip_scan = "v6".into();
+        assert_eq!(pinned_masque_peer(&config), None);
+        config.ip_scan = "v4".into();
+        config.protocol = "wireguard".into();
+        assert_eq!(pinned_masque_peer(&config), None);
+    }
+
     /// The store answers, and the older build's file is kept current.
     ///
     /// No network reaches this test, which is the point twice over: a usable
@@ -6929,17 +6902,19 @@ mod enrollment_tests {
 
     async fn shakes_hands(identity: &account::Identity) -> Result<Duration> {
         wireguard::verify_endpoint(
-            ANCHOR.parse().unwrap(),
-            identity.wg_private_key,
-            identity.wg_peer_public_key,
-            identity.client_id,
-            identity
-                .ipv4
-                .parse()
-                .map_err(|_| AetherError::Other("invalid ipv4".into()))?,
-            &aethernoize::AetherNoizeConfig::off(),
+            &wireguard::Probe {
+                peer: ANCHOR.parse().unwrap(),
+                private_key: identity.wg_private_key,
+                peer_public: identity.wg_peer_public_key,
+                client_id: identity.client_id,
+                local_ipv4: identity
+                    .ipv4
+                    .parse()
+                    .map_err(|_| AetherError::Other("invalid ipv4".into()))?,
+                aethernoize: &aethernoize::AetherNoizeConfig::off(),
+                keepalive: None,
+            },
             Duration::from_secs(6),
-            None,
         )
         .await
     }
@@ -7081,14 +7056,16 @@ mod enrollment_tests {
                 for port in wireguard::WG_PORTS.iter().copied().take(2) {
                     let peer: SocketAddr = format!("{seed}:{port}").parse().unwrap();
                     let result = wireguard::verify_endpoint(
-                        peer,
-                        identity.wg_private_key,
-                        identity.wg_peer_public_key,
-                        identity.client_id,
-                        identity.ipv4.parse().expect("ipv4"),
-                        profile,
+                        &wireguard::Probe {
+                            peer,
+                            private_key: identity.wg_private_key,
+                            peer_public: identity.wg_peer_public_key,
+                            client_id: identity.client_id,
+                            local_ipv4: identity.ipv4.parse().expect("ipv4"),
+                            aethernoize: profile,
+                            keepalive: None,
+                        },
                         std::time::Duration::from_secs(4),
-                        None,
                     )
                     .await;
                     match result {

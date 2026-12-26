@@ -9,4 +9,7 @@
     <files-path
         name="updates"
         path="updates/" />
+    <cache-path
+        name="diagnostic_reports"
+        path="reports/" />
 </paths>

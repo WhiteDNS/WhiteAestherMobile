@@ -1,5 +1,10 @@
 package com.whitedns.whiteaesther.ui
 
+import com.whitedns.whiteaesther.data.AetherProfile
+import com.whitedns.whiteaesther.data.AetherProfileChange
+import com.whitedns.whiteaesther.data.AetherProfileImport
+import com.whitedns.whiteaesther.data.AetherProfileLibrary
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
@@ -61,6 +66,7 @@ import com.whitedns.whiteaesther.ChainState
 import com.whitedns.whiteaesther.BridgeMessage
 import com.whitedns.whiteaesther.EndpointScannerState
 import com.whitedns.whiteaesther.IdentityMessage
+import com.whitedns.whiteaesther.NetworkDiagUiState
 import com.whitedns.whiteaesther.R
 import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.AdvancedGroup
@@ -85,6 +91,7 @@ private enum class Tab(@StringRes val label: Int, val icon: ImageVector) {
 private enum class Destination(val tab: Tab) {
     HOME(Tab.HOME),
     METHOD(Tab.HOME),
+    AETHER_PROFILES(Tab.HOME),
     APPS(Tab.APPS),
     SETTINGS(Tab.SETTINGS),
     ADVANCED(Tab.SETTINGS),
@@ -132,6 +139,13 @@ fun WhiteAestherApp(
     onShareReport: (String) -> Unit = {},
     onCopyReport: (String) -> Unit = {},
     onClearLog: () -> Unit = {},
+    networkDiagState: NetworkDiagUiState = NetworkDiagUiState(),
+    onSetDiagRegion: (com.whitedns.whiteaesther.core.DiagRegion) -> Unit = {},
+    onSetDiagQuickOnly: (Boolean) -> Unit = {},
+    onRunNetworkDiag: (Boolean) -> Unit = {},
+    onCancelNetworkDiag: () -> Unit = {},
+    onApplyDiagRecommendations: () -> Unit = {},
+    onShareHtmlReport: (String) -> Unit = {},
     addresses: AddressPair = AddressPair(),
     traffic: TrafficSample = TrafficSample(),
     update: UpdateChecker.Available? = null,
@@ -150,6 +164,11 @@ fun WhiteAestherApp(
     onAddTile: () -> Unit = {},
     onAddWidget: () -> Unit = {},
     television: Boolean? = null,
+    aetherProfiles: AetherProfileLibrary = AetherProfileLibrary(),
+    onImportAetherProfiles: suspend (String?) -> AetherProfileImport = { AetherProfileImport(emptyList(), 0) },
+    onSelectAetherProfile: (AetherProfile?) -> Unit = {},
+    onChangeAetherProfile: suspend (AetherProfileChange) -> Unit = {},
+    onManualMethod: (AppSettings) -> Unit = onSettingsChange,
 ) {
     var navigation by rememberSaveable(
         stateSaver = listSaver<List<Destination>, String>(
@@ -230,6 +249,8 @@ fun WhiteAestherApp(
         detectedCountry = detectedCountry,
         onOpenNodes = { openDetail(Destination.CHAIN) },
         onOpenAether = { openDetail(Destination.PROTOCOL) },
+        onOpenAetherProfiles = { openDetail(Destination.AETHER_PROFILES) },
+        onManualMethod = onManualMethod,
     )
 
     CompositionLocalProvider(LocalTvMode provides isTelevision) {
@@ -320,6 +341,11 @@ fun WhiteAestherApp(
                         onBack = { goBack() },
                         onOpenAdvancedGroup = { openDetail(it.destination) },
                     )
+                    Destination.AETHER_PROFILES -> AetherProfilesScreen(
+                        settings, aetherProfiles, psiphonRegions, onImportAetherProfiles, onSelectAetherProfile,
+                        onChange = onChangeAetherProfile,
+                        onBack = { goBack() },
+                    )
                     Destination.PROTOCOL -> ProtocolScreen(
                         settings = settings,
                         onSettingsChange = onSettingsChange,
@@ -387,6 +413,13 @@ fun WhiteAestherApp(
                         onShare = onShareReport,
                         onCopy = onCopyReport,
                         onClear = onClearLog,
+                        diagState = networkDiagState,
+                        onSetDiagRegion = onSetDiagRegion,
+                        onSetDiagQuickOnly = onSetDiagQuickOnly,
+                        onRunNetworkDiag = onRunNetworkDiag,
+                        onCancelNetworkDiag = onCancelNetworkDiag,
+                        onApplyDiagRecommendations = onApplyDiagRecommendations,
+                        onShareHtmlReport = onShareHtmlReport,
                     )
                     Destination.IDENTITY -> IdentityScreen(
                         settings = settings,

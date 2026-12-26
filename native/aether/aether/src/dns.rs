@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -8,6 +9,20 @@ use crate::error::{AetherError, Result};
 
 /// The resolver the ECHConfigList is asked for unless --ech-dns names another.
 pub const DEFAULT_ECH_DNS: &str = "udp://1.1.1.1";
+
+/// Fallback chain tried when --ech-dns / AETHER_ECH_DNS is unset.
+/// Bare-IP DoH and TCP/53 bypass UDP/53 HTTPS-RR stripping observed on
+/// filtered ISPs, falling back to plain UDP/53 for open networks.
+pub const DEFAULT_ECH_DNS_FALLBACKS: &[&str] = &[
+    "https://1.1.1.1/dns-query",
+    "https://9.9.9.9/dns-query",
+    "https://8.8.8.8/dns-query",
+    "tcp://1.1.1.1:53",
+    DEFAULT_ECH_DNS,
+];
+
+/// Per-resolver budget when walking `DEFAULT_ECH_DNS_FALLBACKS`.
+const ECH_FALLBACK_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The domain whose ECHConfigList the handshakes offer unless --ech-domain names another.
 pub const DEFAULT_ECH_DOMAIN: &str = "cloudflare-ech.com";
@@ -228,20 +243,28 @@ pub const SESSION_ECH: EchLookup = EchLookup {
     domain_variable: "AETHER_ECH_DOMAIN",
 };
 
-/// The resolver `lookup` names, or the default one.
-fn configured_dns(lookup: &EchLookup) -> std::result::Result<EchDns, String> {
-    let value = std::env::var(lookup.dns_variable).unwrap_or_default();
+/// The resolver `lookup` names, if explicitly configured.
+fn explicit_dns(lookup: &EchLookup) -> std::result::Result<Option<EchDns>, String> {
+    let value = crate::settings::var(lookup.dns_variable).unwrap_or_default();
     let value = value.trim();
-    EchDns::parse(if value.is_empty() {
-        DEFAULT_ECH_DNS
-    } else {
-        value
-    })
+    if value.is_empty() {
+        return Ok(None);
+    }
+    EchDns::parse(value).map(Some)
+}
+
+/// The resolver `lookup` names, or the default one.
+#[allow(dead_code)]
+fn configured_dns(lookup: &EchLookup) -> std::result::Result<EchDns, String> {
+    match explicit_dns(lookup)? {
+        Some(dns) => Ok(dns),
+        None => EchDns::parse(DEFAULT_ECH_DNS),
+    }
 }
 
 /// The domain `lookup` names, or the default one.
 fn configured_domain(lookup: &EchLookup) -> std::result::Result<String, String> {
-    let value = std::env::var(lookup.domain_variable).unwrap_or_default();
+    let value = crate::settings::var(lookup.domain_variable).unwrap_or_default();
     let value = value.trim();
     let name = if value.is_empty() {
         DEFAULT_ECH_DOMAIN
@@ -253,6 +276,74 @@ fn configured_domain(lookup: &EchLookup) -> std::result::Result<String, String> 
     } else {
         Err(format!("{name} is no domain name"))
     }
+}
+
+/// Query one resolver for the domain's ECHConfigList.
+async fn query_ech_dns(
+    dns: &EchDns,
+    domain: &str,
+    fingerprint: &crate::tls::Fingerprint,
+) -> Result<Vec<u8>> {
+    match dns {
+        EchDns::Udp(server) => query_udp(*server, domain).await,
+        EchDns::Tcp(server) => query_tcp(*server, domain).await,
+        EchDns::Https(endpoint) => query_https(endpoint, domain, fingerprint).await,
+    }
+}
+
+/// Try `candidates` in order inside `total_timeout`, stopping at the first
+/// resolver that returns a valid ECHConfigList.
+async fn fetch_ech_from_candidates(
+    candidates: &[EchDns],
+    domain: &str,
+    fingerprint: &crate::tls::Fingerprint,
+    total_timeout: Duration,
+    per_attempt_timeout: Duration,
+) -> Result<Vec<u8>> {
+    let deadline = tokio::time::Instant::now() + total_timeout;
+    let single = candidates.len() == 1;
+    let mut last_err = AetherError::Ech(format!("no ECH DNS resolver configured for {domain}"));
+
+    for (idx, dns) in candidates.iter().enumerate() {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let remaining = deadline - now;
+        let attempt_timeout = if single {
+            remaining
+        } else {
+            remaining.min(per_attempt_timeout)
+        };
+        match tokio::time::timeout(attempt_timeout, query_ech_dns(dns, domain, fingerprint)).await {
+            Ok(Ok(ech)) => {
+                log::info!(
+                    "fetched ECHConfigList ({} bytes) for {domain} via {dns}",
+                    ech.len()
+                );
+                return Ok(ech);
+            }
+            Ok(Err(e)) => {
+                let reason = match e {
+                    AetherError::Ech(reason) => reason,
+                    other => other.to_string(),
+                };
+                last_err = AetherError::Ech(format!("{domain} via {dns} failed: {reason}"));
+                if !single && idx + 1 < candidates.len() {
+                    log::debug!(
+                        "ech lookup via {dns} failed ({reason}); trying next fallback resolver"
+                    );
+                }
+            }
+            Err(_) => {
+                last_err = AetherError::Ech(format!("{dns} did not answer for {domain}"));
+                if !single && idx + 1 < candidates.len() {
+                    log::debug!("ech lookup via {dns} timed out; trying next fallback resolver");
+                }
+            }
+        }
+    }
+    Err(last_err)
 }
 
 /// Fetches an ECHConfigList: the ech parameter of the HTTPS record of the domain
@@ -267,39 +358,25 @@ async fn fetch_ech_config_with(
     lookup: &EchLookup,
     fingerprint: &crate::tls::Fingerprint,
 ) -> Result<Vec<u8>> {
-    let dns = configured_dns(lookup)
-        .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.dns_flag)))?;
+    let explicit =
+        explicit_dns(lookup).map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.dns_flag)))?;
     let domain = configured_domain(lookup)
         .map_err(|e| AetherError::Ech(format!("{}: {e}", lookup.domain_flag)))?;
-    let lookup = async {
-        match &dns {
-            EchDns::Udp(server) => query_udp(*server, &domain).await,
-            EchDns::Tcp(server) => query_tcp(*server, &domain).await,
-            EchDns::Https(endpoint) => query_https(endpoint, &domain, fingerprint).await,
-        }
+    let candidates = match explicit {
+        Some(dns) => vec![dns],
+        None => DEFAULT_ECH_DNS_FALLBACKS
+            .iter()
+            .filter_map(|entry| EchDns::parse(entry).ok())
+            .collect(),
     };
-    let ech = match tokio::time::timeout(ECH_LOOKUP_TIMEOUT, lookup).await {
-        Ok(Ok(ech)) => ech,
-        Ok(Err(e)) => {
-            let reason = match e {
-                AetherError::Ech(reason) => reason,
-                other => other.to_string(),
-            };
-            return Err(AetherError::Ech(format!(
-                "{domain} via {dns} failed: {reason}"
-            )));
-        }
-        Err(_) => {
-            return Err(AetherError::Ech(format!(
-                "{dns} did not answer for {domain}"
-            )));
-        }
-    };
-    log::info!(
-        "fetched ECHConfigList ({} bytes) for {domain} via {dns}",
-        ech.len()
-    );
-    Ok(ech)
+    fetch_ech_from_candidates(
+        &candidates,
+        &domain,
+        fingerprint,
+        ECH_LOOKUP_TIMEOUT,
+        ECH_FALLBACK_ATTEMPT_TIMEOUT,
+    )
+    .await
 }
 
 async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
@@ -315,6 +392,10 @@ async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
         while let Ok(received) = timeout_at(resend_at, sock.recv(&mut buf)).await {
             let n = received?;
             if response_matches(&buf[..n], id, domain, RR_HTTPS) {
+                if buf[2] & 0x02 != 0 {
+                    log::debug!("the ech dns reply over udp was truncated; asking again over tcp");
+                    return query_tcp(server, domain).await;
+                }
                 return answer_ech(&buf[..n], domain);
             }
             log::debug!("discarding an ech dns reply that does not match the query");
@@ -475,7 +556,30 @@ pub fn response_matches(
     u16::from_be_bytes([msg[pos], msg[pos + 1]]) == expected_qtype
 }
 
-fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
+const PROBE_QUERY: [u8; 32] = [
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 10, b'c', b'l', b'o',
+    b'u', b'd', b'f', b'l', b'a', b'r', b'e', 3, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+];
+
+const PROBE_RESOLVERS: [Ipv4Addr; 4] = [
+    Ipv4Addr::new(9, 9, 9, 9),
+    Ipv4Addr::new(208, 67, 222, 222),
+    Ipv4Addr::new(94, 140, 14, 14),
+    Ipv4Addr::new(8, 8, 8, 8),
+];
+
+pub(crate) fn probe_resolver() -> Ipv4Addr {
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+    PROBE_RESOLVERS[TURN.fetch_add(1, Ordering::Relaxed) % PROBE_RESOLVERS.len()]
+}
+
+pub(crate) fn probe_query() -> Vec<u8> {
+    let mut query = PROBE_QUERY.to_vec();
+    query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+    query
+}
+
+pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
     let mut q = Vec::with_capacity(32 + name.len());
     let id: u16 = rand::random();
     q.extend_from_slice(&id.to_be_bytes());
@@ -792,6 +896,14 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_asks_for_the_a_record_of_cloudflare_com_under_a_fresh_id() {
+        let (built, _) = build_query("cloudflare.com", 1);
+        let probes: Vec<Vec<u8>> = (0..8).map(|_| probe_query()).collect();
+        assert!(probes.iter().all(|probe| probe[2..] == built[2..]));
+        assert!(probes.iter().any(|probe| probe[..2] != probes[0][..2]));
+    }
+
+    #[test]
     fn build_query_reports_the_id_it_wrote() {
         let (query, id) = build_query("cloudflare-ech.com", RR_HTTPS);
         assert_eq!(u16::from_be_bytes([query[0], query[1]]), id);
@@ -891,9 +1003,9 @@ mod tests {
     /// hangs up.
     async fn doh_hello(lookup: &EchLookup) -> crate::tls::client_hello::ClientHello {
         let (server, hello) = crate::tls::client_hello::catch().await;
-        std::env::set_var(lookup.dns_variable, format!("https://{server}/dns-query"));
+        crate::settings::set(lookup.dns_variable, format!("https://{server}/dns-query"));
         assert!(fetch_ech_config(lookup).await.is_err());
-        std::env::remove_var(lookup.dns_variable);
+        crate::settings::remove(lookup.dns_variable);
         hello.await.expect("the ClientHello")
     }
 
@@ -1078,12 +1190,12 @@ mod tests {
         const KEY: &[u8] = b"\x00\x05a key";
         for alpn in [&b"\x02h2"[..], &b"\x08http/1.1"[..]] {
             let (server, served) = doh_server(alpn, KEY).await;
-            std::env::set_var(
+            crate::settings::set(
                 LOOKUP.dns_variable,
                 format!("https://{server}/dns-query?ct"),
             );
             let key = fetch_ech_config_with(&LOOKUP, &crate::tls::Fingerprint::default()).await;
-            std::env::remove_var(LOOKUP.dns_variable);
+            crate::settings::remove(LOOKUP.dns_variable);
             assert_eq!(key.expect("the key").as_slice(), KEY, "{alpn:?}");
             let asked = served.await.expect("the server");
             assert_eq!(asked.method, "POST");
@@ -1108,7 +1220,7 @@ mod tests {
         for alpn in [&b"\x02h2"[..], &b"\x08http/1.1"[..]] {
             let (server, served) = doh_server(alpn, KEY).await;
             // doh.example.test is never looked up: the connection goes to the address.
-            std::env::set_var(
+            crate::settings::set(
                 LOOKUP.dns_variable,
                 format!(
                     "https://doh.example.test:{}/dns-query@address=127.0.0.1@sni=front.example.test",
@@ -1116,12 +1228,55 @@ mod tests {
                 ),
             );
             let key = fetch_ech_config_with(&LOOKUP, &crate::tls::Fingerprint::default()).await;
-            std::env::remove_var(LOOKUP.dns_variable);
+            crate::settings::remove(LOOKUP.dns_variable);
             assert_eq!(key.expect("the key").as_slice(), KEY, "{alpn:?}");
             let asked = served.await.expect("the server");
             assert_eq!(asked.server_name.as_deref(), Some("front.example.test"));
             assert_eq!(asked.host, format!("doh.example.test:{}", server.port()));
             assert_eq!(asked.path, "/dns-query");
+        }
+    }
+
+    #[tokio::test]
+    async fn ech_fallback_advances_past_failed_and_stripped_resolvers() {
+        let _setting = crate::upstream::hold_setting().await;
+        const KEY: &[u8] = b"\x00\x05fbkey";
+        let (server, served) = doh_server(b"\x02h2", KEY).await;
+        // Closed local TCP port fails immediately; the second DoH candidate succeeds.
+        let candidates = vec![
+            EchDns::parse("tcp://127.0.0.1:1").unwrap(),
+            EchDns::parse(&format!("https://{server}/dns-query")).unwrap(),
+        ];
+        let key = fetch_ech_from_candidates(
+            &candidates,
+            "cloudflare-ech.com",
+            &crate::tls::Fingerprint::default(),
+            Duration::from_secs(6),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(key.expect("fallback key").as_slice(), KEY);
+        let _ = served.await;
+    }
+
+    #[test]
+    fn explicit_ech_dns_returns_only_that_resolver() {
+        const LOOKUP: EchLookup = EchLookup {
+            dns_flag: "--explicit-test-dns",
+            dns_variable: "AETHER_EXPLICIT_TEST_DNS",
+            domain_flag: "--explicit-test-domain",
+            domain_variable: "AETHER_EXPLICIT_TEST_DOMAIN",
+        };
+        std::env::remove_var(LOOKUP.dns_variable);
+        assert!(explicit_dns(&LOOKUP).unwrap().is_none());
+        std::env::set_var(LOOKUP.dns_variable, "tcp://1.1.1.1:53");
+        let parsed = explicit_dns(&LOOKUP).unwrap();
+        std::env::remove_var(LOOKUP.dns_variable);
+        assert_eq!(parsed, Some(EchDns::parse("tcp://1.1.1.1:53").unwrap()));
+        // Every default fallback entry must parse cleanly.
+        assert!(DEFAULT_ECH_DNS_FALLBACKS.len() >= 4);
+        for entry in DEFAULT_ECH_DNS_FALLBACKS {
+            assert!(EchDns::parse(entry).is_ok(), "invalid fallback: {entry}");
         }
     }
 }

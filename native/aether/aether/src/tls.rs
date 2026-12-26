@@ -841,6 +841,9 @@ const ALPN_H2_HTTP1: &[u8] = b"\x02h2\x08http/1.1";
 /// list, key shares, signature algorithms, certificate compression, an ALPS codepoint, trust
 /// anchor IDs or a server padding BoringSSL does not take stop it, with the option named.
 pub fn check_tls_options() -> Result<()> {
+    crate::opener::Opener::current()?;
+    crate::nat64::check_setting()?;
+    crate::handoff::validate_current()?;
     let named = |flag: &str, e: AetherError| {
         let reason = match e {
             AetherError::Tls(reason) => reason,

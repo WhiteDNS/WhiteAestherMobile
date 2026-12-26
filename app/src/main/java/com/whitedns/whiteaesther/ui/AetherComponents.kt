@@ -634,6 +634,7 @@ fun OptionRow(
     subtitle: String,
     selected: Boolean,
     tag: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -653,7 +654,7 @@ fun OptionRow(
             .selectable(selected = selected, role = Role.RadioButton, interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
             .controllerFocus(interaction, shape)
             .testTag(tag ?: "option-${title.lowercase().replace(' ', '-')}")
-            .padding(horizontal = 10.dp, vertical = 11.dp),
+            .padding(horizontal = 10.dp, vertical = if (trailing == null) 11.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -703,6 +704,7 @@ fun OptionRow(
                 )
             }
         }
+        trailing?.invoke()
     }
 }
 

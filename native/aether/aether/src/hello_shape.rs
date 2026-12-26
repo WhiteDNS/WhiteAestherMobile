@@ -12,6 +12,11 @@ use tokio::io::AsyncWrite;
 pub enum HelloShape {
     Records,
     Compact,
+    /// Keeps the single ClientHello TLS record intact while splitting the
+    /// 5-byte TLS record header across TCP writes (2 + 3 bytes) and then
+    /// mid-SNI. Bypasses CDN anti-fragmentation RST traps that drop
+    /// multi-record ClientHello splits.
+    HeaderSplit,
 }
 
 impl HelloShape {
@@ -19,6 +24,7 @@ impl HelloShape {
         match std::env::var("AETHER_HELLO_SHAPE").as_deref() {
             Ok("records") => Some(Self::Records),
             Ok("compact") => Some(Self::Compact),
+            Ok("header-split") => Some(Self::HeaderSplit),
             _ => None,
         }
     }
@@ -40,13 +46,20 @@ impl HelloShape {
         if hello_len != end - 5 {
             return None;
         }
+        if self == Self::HeaderSplit {
+            // Preserve the single TLS record verbatim; PendingHello splits at
+            // TCP write boundaries (2, 3, mid-SNI, remainder).
+            return Some(input.to_vec());
+        }
         let lengths = match self {
             Self::Records => [5, 94, 1],
             Self::Compact => [0, 104, 1],
+            Self::HeaderSplit => unreachable!(),
         };
         let limit = match self {
             Self::Records => 355,
             Self::Compact => 1024,
+            Self::HeaderSplit => unreachable!(),
         };
         let data = &input[5..end];
         let mut out = Vec::with_capacity(input.len() + 5 * limit.min(data.len() + 1));
@@ -70,9 +83,43 @@ impl HelloShape {
     }
 
     pub fn pending(self, bytes: Vec<u8>) -> PendingHello {
+        if self == Self::HeaderSplit {
+            let total = bytes.len();
+            let rec_end = if total >= 5 {
+                (5 + usize::from(u16::from_be_bytes([bytes[3], bytes[4]]))).min(total)
+            } else {
+                total
+            };
+            let cut = crate::fragment::sni_host_range(&bytes)
+                .map(|(start, end)| start + (end - start).max(2) / 2)
+                .filter(|&c| c > 5 && c < rec_end)
+                .unwrap_or_else(|| 5 + (rec_end.saturating_sub(5) / 2));
+            let mut plan = Vec::with_capacity(4);
+            for b in [2usize, 5, cut, total] {
+                let clamped = b.min(total);
+                if clamped > 0 && plan.last().copied() != Some(clamped) {
+                    plan.push(clamped);
+                }
+            }
+            if plan.is_empty() && total > 0 {
+                plan.push(total);
+            }
+            let first = plan.first().copied().unwrap_or(total);
+            return PendingHello {
+                bytes,
+                offset: 0,
+                boundary: first,
+                chunks: 0,
+                limit: plan.len(),
+                plan: Some(plan),
+                delay_ms: 12,
+                delay: None,
+            };
+        }
         let (first, limit) = match self {
             Self::Records => (109, 355),
             Self::Compact => (114, 11),
+            Self::HeaderSplit => unreachable!(),
         };
         let boundary = first.min(bytes.len());
         PendingHello {
@@ -81,6 +128,8 @@ impl HelloShape {
             boundary,
             chunks: 0,
             limit,
+            plan: None,
+            delay_ms: 1,
             delay: None,
         }
     }
@@ -94,6 +143,8 @@ pub struct PendingHello {
     boundary: usize,
     chunks: usize,
     limit: usize,
+    plan: Option<Vec<usize>>,
+    delay_ms: u64,
     delay: Option<Pin<Box<tokio::time::Sleep>>>,
 }
 
@@ -120,12 +171,16 @@ impl PendingHello {
             self.offset += written;
             if self.offset == self.boundary && self.offset < self.bytes.len() {
                 self.chunks += 1;
-                self.boundary = if self.chunks + 1 >= self.limit {
+                self.boundary = if let Some(plan) = &self.plan {
+                    plan.get(self.chunks).copied().unwrap_or(self.bytes.len())
+                } else if self.chunks + 1 >= self.limit {
                     self.bytes.len()
                 } else {
                     self.offset + 1
                 };
-                self.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(1))));
+                self.delay = Some(Box::pin(tokio::time::sleep(Duration::from_millis(
+                    self.delay_ms,
+                ))));
             }
         }
         Poll::Ready(Ok(()))
@@ -172,9 +227,72 @@ mod tests {
         let packet = hello(100);
         for length in 0..packet.len() {
             assert!(HelloShape::Records.encode(&packet[..length]).is_none());
+            assert!(HelloShape::HeaderSplit.encode(&packet[..length]).is_none());
         }
         let mut packet = packet;
         packet[0] = 23;
         assert!(HelloShape::Compact.encode(&packet).is_none());
+        assert!(HelloShape::HeaderSplit.encode(&packet).is_none());
+    }
+
+    #[tokio::test]
+    async fn header_split_preserves_record_and_splits_header_and_sni() {
+        #[derive(Default)]
+        struct Capture {
+            chunks: Vec<Vec<u8>>,
+        }
+        impl AsyncWrite for Capture {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<io::Result<usize>> {
+                self.chunks.push(buf.to_vec());
+                Poll::Ready(Ok(buf.len()))
+            }
+            fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+            fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+                Poll::Ready(Ok(()))
+            }
+        }
+
+        let host = b"www.cloudflare.com";
+        let mut sni = vec![0x00];
+        sni.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        sni.extend_from_slice(host);
+        let mut list = (sni.len() as u16).to_be_bytes().to_vec();
+        list.extend_from_slice(&sni);
+        let mut ext = vec![0x00, 0x00];
+        ext.extend_from_slice(&(list.len() as u16).to_be_bytes());
+        ext.extend_from_slice(&list);
+        let mut body = vec![0x03, 0x03];
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01, 0x01, 0x00]);
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut hs = vec![0x01, 0x00, (body.len() >> 8) as u8, body.len() as u8];
+        hs.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        record.extend_from_slice(&hs);
+
+        let encoded = HelloShape::HeaderSplit.encode(&record).unwrap();
+        assert_eq!(encoded, record);
+        let mut pending = HelloShape::HeaderSplit.pending(encoded);
+        let mut cap = Capture::default();
+        std::future::poll_fn(|cx| pending.poll_drain(&mut cap, cx))
+            .await
+            .unwrap();
+        assert_eq!(cap.chunks.len(), 4);
+        assert_eq!(cap.chunks[0].len(), 2);
+        assert_eq!(cap.chunks[1].len(), 3);
+        let reassembled: Vec<u8> = cap.chunks.into_iter().flatten().collect();
+        assert_eq!(reassembled, record);
+        let (sni_start, sni_end) = crate::fragment::sni_host_range(&record).unwrap();
+        assert!(pending.plan.as_ref().unwrap()[2] > sni_start);
+        assert!(pending.plan.as_ref().unwrap()[2] < sni_end);
     }
 }
