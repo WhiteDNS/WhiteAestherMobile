@@ -61,6 +61,7 @@ import com.whitedns.whiteaesther.ChainState
 import com.whitedns.whiteaesther.BridgeMessage
 import com.whitedns.whiteaesther.EndpointScannerState
 import com.whitedns.whiteaesther.IdentityMessage
+import com.whitedns.whiteaesther.NetworkDiagUiState
 import com.whitedns.whiteaesther.R
 import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.AdvancedGroup
@@ -132,6 +133,13 @@ fun WhiteAestherApp(
     onShareReport: (String) -> Unit = {},
     onCopyReport: (String) -> Unit = {},
     onClearLog: () -> Unit = {},
+    networkDiagState: NetworkDiagUiState = NetworkDiagUiState(),
+    onSetDiagRegion: (com.whitedns.whiteaesther.core.DiagRegion) -> Unit = {},
+    onSetDiagQuickOnly: (Boolean) -> Unit = {},
+    onRunNetworkDiag: (Boolean) -> Unit = {},
+    onCancelNetworkDiag: () -> Unit = {},
+    onApplyDiagRecommendations: () -> Unit = {},
+    onShareHtmlReport: (String) -> Unit = {},
     addresses: AddressPair = AddressPair(),
     traffic: TrafficSample = TrafficSample(),
     update: UpdateChecker.Available? = null,
@@ -387,6 +395,13 @@ fun WhiteAestherApp(
                         onShare = onShareReport,
                         onCopy = onCopyReport,
                         onClear = onClearLog,
+                        diagState = networkDiagState,
+                        onSetDiagRegion = onSetDiagRegion,
+                        onSetDiagQuickOnly = onSetDiagQuickOnly,
+                        onRunNetworkDiag = onRunNetworkDiag,
+                        onCancelNetworkDiag = onCancelNetworkDiag,
+                        onApplyDiagRecommendations = onApplyDiagRecommendations,
+                        onShareHtmlReport = onShareHtmlReport,
                     )
                     Destination.IDENTITY -> IdentityScreen(
                         settings = settings,

@@ -359,6 +359,13 @@ class MainActivity : ComponentActivity() {
                     onShareReport = ::shareReport,
                     onCopyReport = ::copyReport,
                     onClearLog = EngineLog::clear,
+                    networkDiagState = viewModel.networkDiagState.collectAsStateWithLifecycle().value,
+                    onSetDiagRegion = viewModel::setNetworkDiagRegion,
+                    onSetDiagQuickOnly = viewModel::setNetworkDiagQuickOnly,
+                    onRunNetworkDiag = viewModel::startNetworkDiagnostics,
+                    onCancelNetworkDiag = viewModel::cancelNetworkDiagnostics,
+                    onApplyDiagRecommendations = viewModel::applyRecommendedDiagnosticsSettings,
+                    onShareHtmlReport = ::shareHtmlReport,
                     addresses = viewModel.addresses.collectAsStateWithLifecycle().value,
                     traffic = viewModel.traffic.collectAsStateWithLifecycle().value,
                     update = viewModel.update.collectAsStateWithLifecycle().value,
@@ -470,6 +477,29 @@ class MainActivity : ComponentActivity() {
         }
         openExternal(
             Intent.createChooser(intent, getString(R.string.share_diagnostics)),
+            getString(R.string.err_no_share_target),
+        )
+    }
+
+    private fun shareHtmlReport(path: String) {
+        val file = java.io.File(path)
+        if (!file.exists() || !file.isFile) {
+            explainUnavailable(getString(R.string.net_diag_no_report))
+            return
+        }
+        val uri = FileProvider.getUriForFile(this, "$packageName.updates", file)
+        val intent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/html"
+            putExtra(Intent.EXTRA_SUBJECT, "WhiteAesther network diagnosis report")
+            putExtra(Intent.EXTRA_STREAM, uri)
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+        }
+        if (intent.resolveActivity(packageManager) == null) {
+            explainUnavailable(getString(R.string.err_no_share_target))
+            return
+        }
+        openExternal(
+            Intent.createChooser(intent, getString(R.string.net_diag_export_html)),
             getString(R.string.err_no_share_target),
         )
     }
