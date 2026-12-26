@@ -1,9 +1,9 @@
 # Aether upstream provenance
 
 - Repository: https://github.com/CluvexStudio/Aether
-- Revision: `d58f9d568083129ce2c767c85054021eb3ee6a38` (`v2.4.0`).
-- Version: Aether 2.4.0 network changes, adapted for the Android embedded entry points.
-- Imported: 2026-08-09; network core updated to 2.4.0 on 2026-10-25.
+- Revision: `88393a60b4976f334446ce59f125fa7426fa4ec7` (`v2.5.0`).
+- Version: Aether 2.5.0 with the existing Android embedded interfaces and identity store.
+- Imported: 2026-08-09; baseline updated to 2.5.0 on 2026-12-13.
 - The 2.4 integration adds authenticated API-name/edge fallback, resumable WARP
   activation, updated gateway inputs, extended TLS fingerprint controls, a third
   MASQUE pin and early ownership of embedded SOCKS ports. Boring/tokio-boring
@@ -52,3 +52,12 @@ refactoring must preserve upstream copyright, trademark, and license notices.
   `Floxu1/UAC-SNI-Spoofer-Android` (`core/aether/src/oob.rs`), commit
   `200de3b1f029839d2860042680afebf8817c3a90`. They run as one more lane of the
   verified API race; certificate checks are unchanged.
+- Aether 2.5.0 backports (`88393a6`): HTTP/3 STUN and QUIC opener selection,
+  bounded HTTP/2 reconnects on CONNECT-IP 400, keeping the UDP detour bound
+  after its relay stops, certificate verification for Zero Trust and Tor
+  bridge requests, and NAT64 for the inner WireGuard hop of `wom`.
+  Existing sessions have NAT64 disabled by default. Its relays are reached
+  through the outer MASQUE tunnel. The HTTP/3 bootstrap handoff, the preferred
+  consumer gateway scan inputs and the SOCKS UDP relay bind behavior also come
+  from 2.5.0 and are adapted to the clients' own transport entry points.
+  See `docs/AETHER_2_5_PORT.md` for the current integration status.

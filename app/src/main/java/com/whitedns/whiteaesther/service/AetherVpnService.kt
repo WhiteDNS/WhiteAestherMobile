@@ -1135,6 +1135,7 @@ class AetherVpnService : VpnService() {
             JSONObject(proxyMode)
                 .put("upstreamProxy", "socks5://127.0.0.1:$upstream")
                 .put("transport", TunnelProtocol.H2.wireName)
+                .put("fixedTransport", true)
                 .toString()
         }.getOrDefault(proxyMode)
     }
@@ -1369,8 +1370,8 @@ class AetherVpnService : VpnService() {
                 // on is a fact about this network -- the one the engine path
                 // records too, and what the next attempt starts with. Behind
                 // another hop the framing is forced, and says nothing.
-                if (hop == Carrier.AETHER && upstream == 0) {
-                    rememberWorkingTransport(carrierEngineConfig(configJson, upstream))
+                if (client is AetherCarrierClient && upstream == 0) {
+                    client.preparedConfig?.let(::rememberWorkingTransport)
                 }
                 watchHop(hop, client, configJson, mode, sessionGeneration, attempt)
             }
@@ -1581,6 +1582,7 @@ class AetherVpnService : VpnService() {
      */
     private fun advanceAuto(sessionGeneration: Long, mode: EngineMode, reason: String) {
         autoMode = mode
+        if (AutoPlanner.h2KeepaliveFailed(reason)) lastEngineFailure = reason
         if (autoConnected) {
             EngineLog.record(LogLevel.WARN, "auto", "the connection dropped ($reason); looking again")
             autoSteps = emptyList()
@@ -1814,6 +1816,9 @@ class AetherVpnService : VpnService() {
      * cut off before it could finish.
      */
     private fun autoEngineConfig(base: String, step: AutoStep.Engine): String {
+        if (!step.deep && autoEngineAttempt == 0 && AutoPlanner.h2KeepaliveFailed(lastEngineFailure)) {
+            return raceEngineConfig(AutoRoute.AETHER_H3_QUICK)
+        }
         val proven = autoRemembered?.takeIf {
             it.engineTransport != null && !step.deep && autoEngineAttempt == 0 &&
                 (it != AutoRoute.AETHER_H2_IPV6 || runCatching { JSONObject(base).optString("ipScan") != "v4" }.getOrDefault(false))
@@ -2270,7 +2275,13 @@ class AetherVpnService : VpnService() {
         route,
         deep = route.fullSearch,
         preFlight = autoPreFlight,
-    )
+    ).let { config ->
+        if (route == AutoRoute.AETHER_H3_QUICK && AutoPlanner.h2KeepaliveFailed(lastEngineFailure)) {
+            JSONObject(config).put("fixedTransport", true).toString()
+        } else {
+            config
+        }
+    }
 
     /**
      * Buys the engine an identity over a carrier that is already working.
@@ -2348,6 +2359,7 @@ class AetherVpnService : VpnService() {
     /** Remembers [route] for this network, which is what makes the next connect here quick. */
     private fun autoWon(route: AutoRoute) {
         if (!automatic) return
+        lastEngineFailure = null
         autoConnected = true
         autoToken += 1
         autoPasses = 0
@@ -3150,7 +3162,17 @@ class AetherVpnService : VpnService() {
         }
 
         val delayMs = reconnectDelayMs(reconnectAttempt)
-        val nextConfig = configForAttempt(baseConfigJson ?: configJson, reconnectAttempt)
+        val base = baseConfigJson ?: configJson
+        val retryConfig = if (reconnectAttempt == 1 && transportOf(base) == "auto" &&
+            AutoPlanner.h2KeepaliveFailed(reason)) {
+            AutoPlanner.engineConfig(AutoPlanner.automaticBase(base), AutoRoute.AETHER_H3_QUICK, deep = false)
+        } else {
+            configForAttempt(base, reconnectAttempt)
+        }
+        val nextConfig = JSONObject(retryConfig)
+            .put("fixedTransport", true)
+            .apply { if (secondCarrier == Carrier.AETHER) put("transport", TunnelProtocol.H2.wireName) }
+            .toString()
         val transport = transportOf(nextConfig).uppercase()
         val message =
             "$reason · retry $reconnectAttempt of $MAX_RECONNECT_ATTEMPTS on $transport in ${delayMs / 1_000}s"

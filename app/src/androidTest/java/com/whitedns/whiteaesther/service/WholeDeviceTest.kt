@@ -1,12 +1,23 @@
 package com.whitedns.whiteaesther.service
 
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.SystemClock
 import androidx.test.platform.app.InstrumentationRegistry
 import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.EngineMode
+import com.whitedns.whiteaesther.data.TunnelProtocol
 import org.junit.After
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import java.net.Proxy
+import java.net.SocketTimeoutException
+import java.net.URL
+import javax.net.ssl.HttpsURLConnection
 
 /**
  * The default: whole device, no per-app rules, everything carried.
@@ -72,4 +83,79 @@ class WholeDeviceTest {
         }
         throw AssertionError("whole device never connected")
     }
+
+    @Test
+    fun masqueCarriesHttpsAfterConnecting() {
+        val arguments = InstrumentationRegistry.getArguments()
+        assumeTrue("needs a network and VPN consent", arguments.getString("vpnData") == "true")
+        val protocol = if (arguments.getString("transport") == "h2") TunnelProtocol.H2 else TunnelProtocol.H3
+        val directIp = publicIp()
+        val settings = AppSettings(mode = EngineMode.TUN, transport = protocol, automaticCarrier = false)
+        AetherVpnService.start(context, settings.toNativeJson(context), null, null)
+        val deadline = SystemClock.elapsedRealtime() + 120_000
+        while (EngineStatusStore.status.value.stage != EngineStage.CONNECTED) {
+            val status = EngineStatusStore.status.value
+            assertTrue("MASQUE failed: ${status.message}", status.stage != EngineStage.ERROR)
+            assertTrue("MASQUE did not connect: ${status.message}", SystemClock.elapsedRealtime() < deadline)
+            Thread.sleep(250)
+        }
+        val connectedAt = SystemClock.elapsedRealtime()
+        val connectivity = context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+        for (elapsedSeconds in listOf(0L, 15L, 30L, 60L)) {
+            Thread.sleep((connectedAt + elapsedSeconds * 1_000 - SystemClock.elapsedRealtime()).coerceAtLeast(0))
+            assertEquals("status at ${elapsedSeconds}s", EngineStage.CONNECTED, EngineStatusStore.status.value.stage)
+            assertTrue(
+                "Android did not route this process into the VPN at ${elapsedSeconds}s",
+                connectivity.getNetworkCapabilities(connectivity.activeNetwork)
+                    ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true,
+            )
+            assertNotEquals("HTTPS bypassed the VPN at ${elapsedSeconds}s", directIp, publicIp())
+        }
+        assertHttpsDownload()
+    }
+
+    private fun assertHttpsDownload() {
+        val length = 256 * 1024
+        val connection = openHttps("https://speed.cloudflare.com/__down?bytes=$length")
+        val deadline = SystemClock.elapsedRealtime() + 30_000
+        try {
+            assertEquals("HTTPS download response", 200, connection.responseCode)
+            connection.inputStream.use { input ->
+                val buffer = ByteArray(8192)
+                var received = 0
+                while (received < length) {
+                    val read = try {
+                        input.read(buffer, 0, minOf(buffer.size, length - received))
+                    } catch (error: SocketTimeoutException) {
+                        throw AssertionError("HTTPS download timed out after $received bytes", error)
+                    }
+                    assertTrue("HTTPS download stopped after $received bytes", read > 0)
+                    received += read
+                    assertTrue("HTTPS download stalled after $received bytes", SystemClock.elapsedRealtime() < deadline)
+                }
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun publicIp(): String {
+        val connection = openHttps("https://api.ipify.org/")
+        try {
+            assertEquals("HTTPS response from the IP service", 200, connection.responseCode)
+            return connection.inputStream.bufferedReader().use { it.readText().trim() }.also {
+                assertTrue("HTTPS response did not contain an IPv4 address", it.matches(Regex("""\d{1,3}(\.\d{1,3}){3}""")))
+            }
+        } finally {
+            connection.disconnect()
+        }
+    }
+
+    private fun openHttps(url: String): HttpsURLConnection =
+        (URL(url).openConnection(Proxy.NO_PROXY) as HttpsURLConnection).apply {
+            connectTimeout = 10_000
+            readTimeout = 10_000
+            useCaches = false
+            setRequestProperty("Connection", "close")
+        }
 }

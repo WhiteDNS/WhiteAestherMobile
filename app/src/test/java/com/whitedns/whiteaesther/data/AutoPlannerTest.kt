@@ -6,6 +6,15 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class AutoPlannerTest {
+    @Test fun h2KeepaliveFailureTriesH3BeforeTheRememberedH2Route() {
+        val remembered = AutoRoute.AETHER_H2_QUICK
+        val options = everything.copy(lastEngineFailure = "embedded tunnel exited: masque: h2 keepalive timeout")
+        val lane = AutoPlanner.aetherLane(options, remembered)
+
+        assertEquals(AutoRoute.AETHER_H3_QUICK, lane.first())
+        assertTrue(remembered in lane)
+    }
+
     private val everything = AutoOptions(
         wholeDevice = true,
         chainAvailable = true,

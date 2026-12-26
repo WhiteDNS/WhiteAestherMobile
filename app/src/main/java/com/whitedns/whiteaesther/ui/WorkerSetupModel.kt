@@ -164,7 +164,7 @@ class WorkerSetupModel(application: Application) : AndroidViewModel(application)
         require(deployment.ready) { "Finish deploying before connecting" }
         require(idle()) { "Disconnect the current VPN before switching to a Worker" }
         val configured = deployment.configure(settings.settings.first())
-        settings.save(configured)
+        settings.save(configured, clearAetherProfile = true)
         pendingConnection = configured
         ready()
     }

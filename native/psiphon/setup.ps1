@@ -16,7 +16,6 @@ $root = Split-Path -Parent (Split-Path -Parent $here)
 $dest = Join-Path $root 'app/src/main/assets/psiphon_server_entries.txt'
 $keyFile = Join-Path $here 'server_entry_signature_key.txt'
 $thirdParty = Join-Path $here 'third_party'
-$checkout = Join-Path $thirdParty 'psiphon-tunnel-core'
 # Beside the checkout rather than beside the list: anything next to the list is
 # under assets/ and would ship inside the APK.
 $marker = Join-Path $thirdParty 'server_list.verified'
@@ -35,10 +34,11 @@ $Path   = 'app/src/main/assets/server_entries.txt'
 $Sha256 = '6d6d10c4ef8eaf656cb9614513568f40d5590477fc25215507517d51fc6a293e'
 
 # The tunnel-core whose own code checks the signatures: the revision the app
-# ships as ca.psiphon:psiphontunnel:2.0.41, so the answer here is the answer the
+# ships as ca.psiphon:psiphontunnel:2.0.44, so the answer here is the answer the
 # phone will give.
 $TunnelCoreRepo = 'https://github.com/Psiphon-Labs/psiphon-tunnel-core.git'
-$TunnelCoreRev  = 'v2.0.41'
+$TunnelCoreRev  = 'v2.0.44'
+$checkout = Join-Path $thirdParty "psiphon-tunnel-core-$TunnelCoreRev"
 
 function Get-Sha256([string]$file) {
     (Get-FileHash $file -Algorithm SHA256).Hash.ToLower()
@@ -59,13 +59,13 @@ function Get-TextSha256([string]$text) {
 # app reject every entry at runtime and quietly stop connecting, or a list that
 # is not Psiphon's, which is worse. So this refuses rather than warns.
 #
-# Verified once per list-and-key pair. Those are the two things that can change,
+# Verified once per list, key and verifier version. They rarely change,
 # and neither changes between two ordinary builds, so checking every time would
 # only make Go and a clone of tunnel-core part of every local build. CI starts
 # from nothing, so it always checks.
 function Test-ServerList([string]$list) {
     $key = (Get-Content $keyFile -Raw).Trim()
-    $pair = "$(Get-Sha256 $list) $(Get-TextSha256 $key)"
+    $pair = "$TunnelCoreRev $(Get-Sha256 $list) $(Get-TextSha256 $key)"
     if ((Test-Path $marker) -and ((Get-Content $marker -Raw).Trim() -eq $pair)) {
         Write-Host "  server list already verified against this signature key" -ForegroundColor Cyan
         return
@@ -101,7 +101,7 @@ function Test-ServerList([string]$list) {
         # The host's own toolchain, whatever the build is targeting.
         $env:CGO_ENABLED = '0'
         Remove-Item Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue
-        # tunnel-core v2.0.41 declares go 1.26.0. The workflows install an older
+        # tunnel-core declares Go 1.26. The workflows install an older
         # Go for the rest of the build and set GOTOOLCHAIN=local, which makes Go
         # refuse the module outright rather than fetch the toolchain it names.
         # Auto, for this step only, lets it fetch exactly that toolchain without

@@ -91,7 +91,7 @@ class NetworkPreFlightTest {
     @Test
     fun endpointDiscoveryProfilesRespectPreFlightHints() {
         val hint = NetworkPreFlightHint(quicBlocked = true, antiFragTrap = true)
-        val profiles = EndpointDiscovery.profiles(AppSettings(transport = TunnelProtocol.AUTO), TunnelProtocol.H2, hint)
+        val profiles = EndpointDiscovery.profiles(AppSettings(transport = TunnelProtocol.AUTO), TunnelProtocol.H2, preFlight = hint)
         assertEquals(TlsFragmentMode.HEADER_SPLIT, profiles.first().fragmentMode)
         val firstH3 = profiles.indexOfFirst { it.transport == TunnelProtocol.H3 }
         val lastH2 = profiles.indexOfLast { it.transport == TunnelProtocol.H2 }

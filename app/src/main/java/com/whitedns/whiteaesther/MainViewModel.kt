@@ -1,5 +1,11 @@
 package com.whitedns.whiteaesther
 
+import com.whitedns.whiteaesther.data.AetherProfile
+import com.whitedns.whiteaesther.data.AetherProfileChange
+import com.whitedns.whiteaesther.data.AetherProfileImport
+import com.whitedns.whiteaesther.data.AetherProfileLibrary
+import com.whitedns.whiteaesther.data.AetherSubscription
+
 import android.app.Application
 import android.os.FileObserver
 import androidx.annotation.StringRes
@@ -562,11 +568,49 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var pendingRestart: Job? = null
 
-    fun save(settings: AppSettings) {
+    val aetherProfiles = repository.aetherProfiles.stateIn(
+        viewModelScope, SharingStarted.WhileSubscribed(5_000), AetherProfileLibrary(),
+    )
+
+    suspend fun importAetherProfiles(input: String?): AetherProfileImport = withContext(Dispatchers.IO) {
+        val value = input?.trim() ?: requireNotNull(repository.aetherSubscriptionUrl())
+        val source = value.takeIf { it.startsWith("https://", ignoreCase = true) }
+        val imported = if (source == null) {
+            AetherProfileImport(listOf(requireNotNull(AetherProfile.parse(value))), 0)
+        } else {
+            AetherSubscription.fetch(source)
+        }
+        repository.importAetherProfiles(imported.profiles, source)
+        imported
+    }
+
+    suspend fun changeAetherProfile(change: AetherProfileChange) {
+        if (repository.changeAetherProfile(change)) restartAfterAetherProfileChange()
+    }
+
+    private suspend fun restartAfterAetherProfileChange() {
+        pendingRestart?.cancel()
+        if (sessionRunning()) restartWith(repository.settings.first().forConnection())
+    }
+
+    fun selectAetherProfile(profile: AetherProfile?) {
+        viewModelScope.launch {
+            if (repository.settings.first().aetherProfile == profile) return@launch
+            repository.selectAetherProfile(profile)
+            restartAfterAetherProfileChange()
+        }
+    }
+
+    fun save(settings: AppSettings) = save(settings, clearProfile = false)
+
+    fun selectManualMethod(settings: AppSettings) = save(settings, clearProfile = true)
+
+    private fun save(settings: AppSettings, clearProfile: Boolean) {
         viewModelScope.launch {
             val previous = repository.settings.first()
-            repository.save(settings)
-            if (!settings.connectionChoiceChanged(previous) || !sessionRunning()) return@launch
+            repository.save(settings, clearAetherProfile = clearProfile)
+            val profileCleared = clearProfile && previous.aetherProfile != null
+            if ((!profileCleared && !settings.connectionChoiceChanged(previous)) || !sessionRunning()) return@launch
             // The rule fields save on every keystroke. A reconnect per letter
             // would drop the connection over and over while someone types, so a
             // change to the rules alone waits for the typing to stop.
@@ -575,8 +619,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ).connectionChoiceChanged(settings)
             pendingRestart?.cancel()
             pendingRestart = viewModelScope.launch {
-                if (rulesOnly) delay(RULE_EDIT_SETTLE_MS)
-                val latest = repository.settings.first()
+                if (rulesOnly && !profileCleared) delay(RULE_EDIT_SETTLE_MS)
+                val latest = repository.settings.first().forConnection()
                 if (sessionRunning()) restartWith(latest)
             }
         }

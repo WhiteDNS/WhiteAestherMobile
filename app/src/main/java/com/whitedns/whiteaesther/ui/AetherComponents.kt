@@ -56,6 +56,8 @@ import androidx.compose.ui.text.style.TextDirection
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.stateDescription
 import com.whitedns.whiteaesther.R
 import com.whitedns.whiteaesther.ui.theme.AetherTheme
 import com.whitedns.whiteaesther.ui.theme.AetherType
@@ -234,6 +236,9 @@ fun PageTitle(title: String, subtitle: String? = null) {
             // fit, an ellipsis says so and a severed word does not.
             style = AetherTheme.type.PageTitle,
             color = AetherTheme.colors.text,
+            // Announced as a heading, so TalkBack's heading navigation can
+            // jump straight to the top of each screen.
+            modifier = Modifier.semantics { heading() },
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
@@ -264,7 +269,7 @@ fun CrumbBar(text: String, onBack: (() -> Unit)? = null) {
                     .border(1.dp, AetherTheme.colors.line, backShape)
                     .background(AetherTheme.colors.ink2)
                     .tvControllerActivation(onClick = onBack)
-                    .clickable(backInteraction, LocalIndication.current, onClick = onBack)
+                    .clickable(backInteraction, LocalIndication.current, role = Role.Button, onClick = onBack)
                     .controllerFocus(backInteraction, backShape)
                     .testTag("back-button"),
                 contentAlignment = Alignment.Center,
@@ -316,7 +321,8 @@ typealias ColumnScopeAlias = androidx.compose.foundation.layout.ColumnScope
 @Composable
 fun CardHead(title: String, subtitle: String? = null) {
     Column(Modifier.padding(start = 15.dp, end = 15.dp, top = 14.dp, bottom = 2.dp)) {
-        Text(title, style = AetherTheme.type.CardTitle, color = AetherTheme.colors.text)
+        Text(title, style = AetherTheme.type.CardTitle, color = AetherTheme.colors.text,
+            modifier = Modifier.semantics { heading() })
         if (subtitle != null) {
             Spacer(Modifier.height(2.dp))
             Text(subtitle, style = AetherTheme.type.Small, color = AetherTheme.colors.text2)
@@ -353,7 +359,7 @@ fun RowCard(
                 if (onClick != null) {
                     Modifier
                         .tvControllerActivation(onClick = onClick)
-                        .clickable(interaction, LocalIndication.current, onClick = onClick)
+                        .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = onClick)
                         .controllerFocus(interaction, shape)
                 } else {
                     Modifier
@@ -628,6 +634,7 @@ fun OptionRow(
     subtitle: String,
     selected: Boolean,
     tag: String? = null,
+    trailing: (@Composable () -> Unit)? = null,
     onClick: () -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -647,7 +654,7 @@ fun OptionRow(
             .selectable(selected = selected, role = Role.RadioButton, interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
             .controllerFocus(interaction, shape)
             .testTag(tag ?: "option-${title.lowercase().replace(' ', '-')}")
-            .padding(horizontal = 10.dp, vertical = 11.dp),
+            .padding(horizontal = 10.dp, vertical = if (trailing == null) 11.dp else 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp),
     ) {
@@ -697,6 +704,7 @@ fun OptionRow(
                 )
             }
         }
+        trailing?.invoke()
     }
 }
 
@@ -710,6 +718,7 @@ fun AdvancedSection(
     content: @Composable ColumnScopeAlias.() -> Unit,
 ) {
     val rotation by animateFloatAsState(if (expanded) 180f else 0f, label = "advanced-chevron")
+    val expandedState = stringResource(if (expanded) R.string.a11y_expanded else R.string.a11y_collapsed)
     val interaction = remember { MutableInteractionSource() }
     val shape = RoundedCornerShape(14.dp)
     Column(Modifier.fillMaxWidth()) {
@@ -717,7 +726,8 @@ fun AdvancedSection(
             Modifier
                 .fillMaxWidth()
                 .tvControllerActivation(onClick = onToggle)
-                .clickable(interaction, LocalIndication.current, onClick = onToggle)
+                .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = onToggle)
+                .semantics { stateDescription = expandedState }
                 .controllerFocus(interaction, shape)
                 .testTag(tag)
                 .padding(horizontal = 15.dp, vertical = 13.dp),
@@ -776,7 +786,7 @@ fun AttentionCard(
                                 .clip(RoundedCornerShape(8.dp))
                                 .border(1.dp, tone.copy(alpha = 0.42f), RoundedCornerShape(8.dp))
                                 .tvControllerActivation(onClick = action)
-                                .clickable(interaction, LocalIndication.current, onClick = action)
+                                .clickable(interaction, LocalIndication.current, role = Role.Button, onClick = action)
                                 .controllerFocus(interaction, RoundedCornerShape(8.dp))
                                 .padding(horizontal = 13.dp, vertical = 7.dp),
                             contentAlignment = Alignment.Center,

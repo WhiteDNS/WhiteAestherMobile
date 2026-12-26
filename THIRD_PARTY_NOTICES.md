@@ -10,7 +10,7 @@ and the GPL-3.0 parts remain GPL-3.0.
 ## Aether — AGPL-3.0
 
 The native engine is vendored from `CluvexStudio/Aether` revision
-`d58f9d568083129ce2c767c85054021eb3ee6a38`, released as `v2.4.0`, with
+`88393a60b4976f334446ce59f125fa7426fa4ec7`, released as `v2.5.0`, with
 Android adaptations listed in `native/aether/UPSTREAM.md`. The original license and revision
 record are included under `native/aether/`.
 
@@ -82,7 +82,7 @@ Shipped as `libwhiteaestherchain.so`.
 No GPL-3.0 component is committed to this repository. The chain's two are
 fetched at build time, at the exact revisions above, by `native/chain/setup.ps1`;
 psiphon-tunnel-core is resolved as a pinned maven dependency from Psiphon's own
-distribution, and its source for that version is the `v2.0.41` tag of the
+distribution, and its source for that version is the `v2.0.44` tag of the
 repository named above. Those
 revisions are pinned in that script, so the source corresponding to any binary
 we ship can be obtained by running it, or by fetching the revisions directly
@@ -94,10 +94,10 @@ The GPL-3.0 text is in [licenses/GPL-3.0.txt](licenses/GPL-3.0.txt).
 
 The Psiphon carrier is
 [Psiphon-Labs/psiphon-tunnel-core](https://github.com/Psiphon-Labs/psiphon-tunnel-core),
-taken as `ca.psiphon:psiphontunnel:2.0.41` from Psiphon's own maven
+taken as `ca.psiphon:psiphontunnel:2.0.44` from Psiphon's own maven
 distribution at
 `https://raw.githubusercontent.com/Psiphon-Labs/psiphon-tunnel-core-Android-library/master`,
-which corresponds to the `v2.0.41` tag of the source repository.
+which corresponds to the `v2.0.44` tag of the source repository.
 
 Unmodified. It runs in its own process (`:psiphon`) and this app talks to it
 through the library's published `PsiphonTunnel` API only.

@@ -301,6 +301,7 @@ object EndpointAddress {
 
 data class AppSettings(
     val mode: EngineMode = EngineMode.TUN,
+    val aetherProfile: AetherProfile? = null,
     val proxyPort: Int = 1819,
     /**
      * Which engine carries the tunnel.
@@ -718,6 +719,8 @@ data class AppSettings(
         RouteRule.normalize(effectiveRouteBlock()) != RouteRule.normalize(previous.effectiveRouteBlock()) ||
             RouteRule.normalize(effectiveRouteDirect()) != RouteRule.normalize(previous.effectiveRouteDirect()) ||
             routeSniff != previous.routeSniff
+
+    fun forConnection(): AppSettings = aetherProfile?.applyTo(this) ?: this
 
     fun toNativeJson(context: Context): String {
         val json = JSONObject()
