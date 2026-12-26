@@ -192,6 +192,18 @@ TCP setup, close completed connections, and remove the implicit third-party
 fallback relay. Relays are used only when the user explicitly configures one.
 The upstream license is included in `licenses/GPL-3.0-BPB.txt`.
 
+## FilterNet diagnostic engine — MIT
+
+`native/chain/filternet/` is vendored from
+[v7lthronyx1/filternet](https://github.com/v7lthronyx1/filternet) revision
+`0b0054c` (`v2.5.1`, pure Go standard library), compiled into
+`libwhiteaestherchain.so` so the process keeps a single Go runtime.
+Android adaptations add `LocalDNS`, `LocalGateway`, `DisableRemoteRegionFetch`
+(preventing silent background GitHub fetches), and a bounded `RunPreFlight`
+helper. Regional configs in `app/src/main/res/raw/filternet_region_*.json` are
+bundled verbatim from the same revision.
+The license text is in [licenses/MIT-FilterNet.txt](licenses/MIT-FilterNet.txt).
+
 ## Everything else
 
 Other Kotlin, Rust, and Go dependencies retain their respective upstream

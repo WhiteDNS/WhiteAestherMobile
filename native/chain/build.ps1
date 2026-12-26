@@ -13,6 +13,9 @@
 param([string[]]$Abi = @('arm64-v8a', 'x86_64', 'armeabi-v7a'))
 
 $ErrorActionPreference = 'Stop'
+if ($env:GOTMPDIR -and -not (Test-Path -LiteralPath $env:GOTMPDIR)) {
+    $env:GOTMPDIR = [IO.Path]::GetTempPath()
+}
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $core = Join-Path $here 'third_party/flclash/core'
 $out  = Join-Path $here 'build'
@@ -23,12 +26,33 @@ if (-not (Test-Path (Join-Path $core 'go.mod'))) {
 
 Copy-Item -LiteralPath (Join-Path $here 'catalog/catalog.go') -Destination (Join-Path $core 'wa_catalog.go') -Force
 Copy-Item -LiteralPath (Join-Path $here 'catalog/provider/catalog.go') -Destination (Join-Path $core 'Clash.Meta/adapter/provider/wa_catalog.go') -Force
+
+# Stage vendored pure-Go FilterNet diagnostics into the single Go runtime.
+$fnSrc = Join-Path $here 'filternet'
+$fnDst = Join-Path $core 'filternet'
+if (Test-Path $fnDst) { Remove-Item -Recurse -Force $fnDst }
+New-Item -ItemType Directory -Force -Path $fnDst | Out-Null
+Copy-Item -Path (Join-Path $fnSrc '*.go') -Destination $fnDst -Force
+Copy-Item -LiteralPath (Join-Path $here 'diag/diag.go') -Destination (Join-Path $core 'wa_diag.go') -Force
+Copy-Item -LiteralPath (Join-Path $here 'diag/protect_android.go') -Destination (Join-Path $core 'wa_diag_protect_android.go') -Force
+Copy-Item -LiteralPath (Join-Path $here 'diag/protect_other.go') -Destination (Join-Path $core 'wa_diag_protect_other.go') -Force
+
 $dispatchFile = Join-Path $core 'method.go'
 $dispatch = [IO.File]::ReadAllText($dispatchFile)
 if (-not $dispatch.Contains('case "previewProxies":')) {
     $anchor = "`tcase getProxiesMethod:"
     if (-not $dispatch.Contains($anchor)) { throw 'Proxy preview dispatcher anchor missing' }
     $dispatch = $dispatch.Replace($anchor, "`tcase `"previewProxies`":`n`t`thandleProxyCatalog(call, response)`n`t`treturn`n$anchor")
+    [IO.File]::WriteAllText($dispatchFile, $dispatch)
+}
+if (-not $dispatch.Contains('case "startNetworkDiag":')) {
+    $anchor = "`tcase getProxiesMethod:"
+    if (-not $dispatch.Contains($anchor)) { throw 'Network diag dispatcher anchor missing' }
+    $cases = "`tcase `"startNetworkDiag`":`n`t`thandleStartNetworkDiag(call, response)`n`t`treturn`n" +
+             "`tcase `"pollNetworkDiag`":`n`t`thandlePollNetworkDiag(call, response)`n`t`treturn`n" +
+             "`tcase `"cancelNetworkDiag`":`n`t`thandleCancelNetworkDiag(call, response)`n`t`treturn`n" +
+             "`tcase `"runNetworkPreFlight`":`n`t`thandleRunNetworkPreFlight(call, response)`n`t`treturn`n"
+    $dispatch = $dispatch.Replace($anchor, "$cases$anchor")
     [IO.File]::WriteAllText($dispatchFile, $dispatch)
 }
 

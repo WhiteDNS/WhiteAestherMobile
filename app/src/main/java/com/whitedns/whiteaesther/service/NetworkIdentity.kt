@@ -25,6 +25,32 @@ object NetworkIdentity {
         val handle: Long? = null,
     )
 
+    data class UnderlyingLinkInfo(
+        val dnsServers: List<String> = emptyList(),
+        val gateway: String? = null,
+    ) {
+        fun firstIpv4Dns(): String = dnsServers.firstOrNull { isIpv4Literal(it) }.orEmpty()
+        fun ipv4Gateway(): String = gateway?.takeIf { isIpv4Literal(it) }.orEmpty()
+    }
+
+    private fun isIpv4Literal(value: String): Boolean {
+        val parts = value.split('.')
+        return parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it in '0'..'9' } && p.toInt() in 0..255 }
+    }
+
+    fun underlyingLinkInfo(context: Context): UnderlyingLinkInfo {
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            ?: return UnderlyingLinkInfo()
+        val network = underlying(connectivity) ?: return UnderlyingLinkInfo()
+        val link = runCatching { connectivity.getLinkProperties(network) }.getOrNull()
+            ?: return UnderlyingLinkInfo()
+        val gateway = link.routes
+            .firstOrNull { it.isDefaultRoute && it.gateway != null }
+            ?.gateway?.hostAddress
+        val dns = link.dnsServers.mapNotNull { it.hostAddress }
+        return UnderlyingLinkInfo(dnsServers = dns, gateway = gateway)
+    }
+
     fun current(context: Context): Snapshot {
         // Unknown is not offline. A phone that will not say is given the
         // benefit of the doubt, because the alternative is refusing to connect.
