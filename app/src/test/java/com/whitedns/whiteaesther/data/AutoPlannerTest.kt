@@ -226,6 +226,7 @@ class AutoPlannerTest {
         val everythingAddedUp = AutoPlanner.plan(null, everything).sumOf { step ->
             when (step) {
                 is AutoStep.Engine -> step.budgetMs
+                is AutoStep.DirectExitChain -> step.budgetMs
                 is AutoStep.Race -> step.lanes.sumOf { lane ->
                     lane.startAfterMs + lane.routes.sumOf { AutoPlanner.budgetMs(it) }
                 }
@@ -310,7 +311,7 @@ class AutoPlannerTest {
 
         // One race, nothing before it: a cold Psiphon gets its whole window
         // from the moment the user taps, not a minute later.
-        assertEquals(1, plan.size)
+        assertEquals(2, plan.size)
         val race = plan[0] as AutoStep.Race
         assertTrue(race.lanes[0].routes.all { it.racesEngine })
         assertEquals(0L, race.lanes[0].startAfterMs)
@@ -321,6 +322,8 @@ class AutoPlannerTest {
             race.lanes[2].routes,
         )
         assertEquals(AutoPlanner.SECOND_LANE_AFTER_MS, race.lanes[2].startAfterMs)
+        val mixed = plan[1] as AutoStep.Race
+        assertTrue(mixed.lanes.single().routes.all { it.isChain })
     }
 
     @Test
@@ -359,11 +362,11 @@ class AutoPlannerTest {
 
         val plan = AutoPlanner.plan(null, knownGood.copy(engineFailedHere = true))
 
-        // Straight to the race -- and the engine is still in it, in its own
-        // lane, so nothing has been given up except the wait in front.
-        assertEquals(1, plan.size)
+        // Solo race leads immediately; mixed two-hop escalation follows.
+        assertEquals(2, plan.size)
         val race = plan[0] as AutoStep.Race
         assertTrue(race.lanes[0].routes.all { it.racesEngine })
+        assertTrue((plan[1] as AutoStep.Race).lanes.single().routes.all { it.isChain })
     }
 
     @Test
@@ -374,8 +377,9 @@ class AutoPlannerTest {
         // than the failure that just happened on this same network.
         val plan = AutoPlanner.plan(AutoRoute.AETHER, options)
 
-        assertEquals(1, plan.size)
+        assertEquals(2, plan.size)
         assertTrue(plan[0] is AutoStep.Race)
+        assertTrue((plan[1] as AutoStep.Race).lanes.single().routes.all { it.isChain })
     }
 
     @Test
@@ -395,8 +399,13 @@ class AutoPlannerTest {
                 AutoRoute.AETHER_H2_ECH,
                 AutoRoute.AETHER_H3_ECH,
                 AutoRoute.AETHER_H2_HEADER_SPLIT,
+                AutoRoute.AETHER_H2_CLEAN_SNI,
+                AutoRoute.AETHER_H2_AGGRESSIVE,
                 AutoRoute.AETHER_H2_COMPACT,
+                AutoRoute.AETHER_H2_IPV4,
                 AutoRoute.AETHER_H2_IPV6,
+                AutoRoute.AETHER_WG,
+                AutoRoute.AETHER_WIW,
                 AutoRoute.AETHER_WOM,
                 AutoRoute.AETHER_H2_FULL,
                 AutoRoute.AETHER_MIM,
@@ -487,7 +496,8 @@ class AutoPlannerTest {
 
         assertEquals(AutoStep.Engine(AutoPlanner.ENGINE_REMEMBERED_MS, deep = false), plan[0])
         assertTrue(plan[1] is AutoStep.Race)
-        assertEquals(2, plan.size)
+        assertTrue(plan[2] is AutoStep.Race)
+        assertEquals(3, plan.size)
     }
 
     @Test
@@ -495,8 +505,8 @@ class AutoPlannerTest {
         val options = everything.copy(engineWorkedBefore = true)
 
         assertTrue(AutoPlanner.plan(null, options)[0] is AutoStep.Engine)
-        // What this network is remembered for still decides.
-        assertEquals(1, AutoPlanner.plan(AutoRoute.PSIPHON, options).size)
+        // What this network is remembered for still decides (solo race + mixed escalation).
+        assertEquals(2, AutoPlanner.plan(AutoRoute.PSIPHON, options).size)
     }
 
     @Test
@@ -529,7 +539,7 @@ class AutoPlannerTest {
 
             // The engine failed first here since, so this is the race alone.
             val plan = AutoPlanner.plan(remembered, everything.copy(engineFailedHere = true))
-            val race = plan.single() as AutoStep.Race
+            val race = plan.first() as AutoStep.Race
             assertEquals(tactic, race.lanes[0].routes.first())
             // Moved, not added: every other rung is still behind it.
             assertEquals(AutoPlanner.aetherLane(everything).toSet(), race.lanes[0].routes.toSet())
@@ -658,11 +668,19 @@ class AutoPlannerTest {
         everyPlan { plan ->
             plan.filterIsInstance<AutoStep.Race>().forEach { race ->
                 assertTrue(race.lanes.none { AutoRoute.AETHER in it.routes })
-                val carriers = race.lanes.map { lane -> lane.routes.map { it.carrier }.toSet() }
+                val laneCarriers = race.lanes.map { lane ->
+                    lane.routes.flatMap { route -> listOfNotNull(route.carrier, route.secondCarrier) }.toSet()
+                }
                 // One engine, one tor, one Psiphon: lanes run side by side, so
-                // two lanes sharing a carrier would start it twice.
-                assertTrue(carriers.all { it.size == 1 })
-                assertEquals(carriers.size, carriers.flatten().toSet().size)
+                // no two lanes may touch the same carrier at once. Solo lanes
+                // own exactly one carrier; mixed-chain escalation runs in a
+                // single sequential lane.
+                val soloLanes = race.lanes.filter { lane -> lane.routes.none { it.isChain } }
+                val chainLanes = race.lanes.filter { lane -> lane.routes.any { it.isChain } }
+                assertTrue(soloLanes.all { lane -> lane.routes.map { it.carrier }.toSet().size == 1 })
+                assertTrue(chainLanes.size <= 1)
+                val allCarriers = laneCarriers.flatten()
+                assertEquals(allCarriers.size, allCarriers.toSet().size)
             }
         }
     }

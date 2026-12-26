@@ -39,6 +39,14 @@ enum class AutoRoute(
     val encryptedHello: Boolean? = null,
     val helloShape: String? = null,
     val engineIpScan: String? = null,
+    /** Second hop carrier for mixed two-hop routes tried during Automatic escalation. */
+    val secondCarrier: Carrier? = null,
+    /** Optional obfuscation profile override for adaptive solo rungs. */
+    val noizeProfile: String? = null,
+    /** Optional clean SNI override (applied only when user left masqueSni blank). */
+    val masqueSni: String? = null,
+    /** Optional TLS GREASE toggle override for aggressive DPI bypass rungs. */
+    val disableGrease: Boolean? = null,
 ) {
     /**
      * The engine on the interface, as a session carried by Aether alone has
@@ -81,7 +89,27 @@ enum class AutoRoute(
     AETHER_H2_RECORDS("aether-h2-records", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "records"),
     AETHER_H2_COMPACT("aether-h2-compact", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "compact"),
     AETHER_H2_HEADER_SPLIT("aether-h2-header-split", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, helloShape = "header-split"),
+    AETHER_H2_CLEAN_SNI(
+        "aether-h2-clean-sni",
+        Carrier.AETHER,
+        engineTransport = "h2",
+        fragmentTls = true,
+        helloShape = "header-split",
+        masqueSni = "speed.cloudflare.com",
+    ),
+    AETHER_H2_AGGRESSIVE(
+        "aether-h2-aggressive",
+        Carrier.AETHER,
+        engineTransport = "h2",
+        fragmentTls = true,
+        helloShape = "records",
+        noizeProfile = "aggressive",
+        disableGrease = true,
+    ),
+    AETHER_H2_IPV4("aether-h2-ipv4", Carrier.AETHER, engineTransport = "h2", fragmentTls = true, engineIpScan = "v4"),
     AETHER_H2_IPV6("aether-h2-ipv6", Carrier.AETHER, engineTransport = "h2", engineIpScan = "v6"),
+    AETHER_WG("aether-wg", Carrier.AETHER, engineTransport = "wg", noizeProfile = "aggressive"),
+    AETHER_WIW("aether-wiw", Carrier.AETHER, engineTransport = "wiw", noizeProfile = "aggressive"),
     AETHER_WOM("aether-wom", Carrier.AETHER, engineTransport = "wom"),
 
     /** One deep search, kept for the network whose answer really is in the pool. */
@@ -100,24 +128,38 @@ enum class AutoRoute(
     AETHER_AS_SET("aether-as-set", Carrier.AETHER, fullSearch = true),
 
     PSIPHON("psiphon", Carrier.PSIPHON),
+    WORKER("worker", Carrier.WORKER),
     TOR_CUSTOM("tor-custom", Carrier.TOR, TorBridge.CUSTOM),
     TOR_SNOWFLAKE("tor-snowflake", Carrier.TOR, TorBridge.SNOWFLAKE),
     TOR_OBFS4("tor-obfs4", Carrier.TOR, TorBridge.OBFS4),
     TOR_DIRECT("tor-direct", Carrier.TOR, TorBridge.NONE),
+
+    // Mixed two-hop chains escalated after the solo race.
+    CHAIN_AETHER_PSIPHON("chain-aether-psiphon", Carrier.AETHER, secondCarrier = Carrier.PSIPHON, engineTransport = "h2"),
+    CHAIN_PSIPHON_AETHER("chain-psiphon-aether", Carrier.PSIPHON, secondCarrier = Carrier.AETHER, engineTransport = "h2"),
+    CHAIN_AETHER_TOR("chain-aether-tor", Carrier.AETHER, secondCarrier = Carrier.TOR, engineTransport = "h2", torBridge = TorBridge.NONE),
+    CHAIN_PSIPHON_TOR("chain-psiphon-tor", Carrier.PSIPHON, secondCarrier = Carrier.TOR, torBridge = TorBridge.NONE),
+    CHAIN_TOR_PSIPHON("chain-tor-psiphon", Carrier.TOR, secondCarrier = Carrier.PSIPHON, torBridge = TorBridge.SNOWFLAKE),
+    CHAIN_TOR_AETHER("chain-tor-aether", Carrier.TOR, secondCarrier = Carrier.AETHER, engineTransport = "h2", torBridge = TorBridge.SNOWFLAKE),
+
+    /** Last-resort direct connection through the user's configured Exit Chain nodes. */
+    EXIT_CHAIN_DIRECT("exit-chain-direct", Carrier.PROXY),
     ;
 
-    /** True for the engine running as a carrier in a race rather than on the interface. */
-    val racesEngine: Boolean get() = carrier == Carrier.AETHER && this != AETHER
+    /** True for mixed two-hop routes pairing two distinct carriers. */
+    val isChain: Boolean get() = secondCarrier != null
+
+    /** True when this route can carry UDP datagrams end-to-end. */
+    val effectiveCarriesUdp: Boolean get() = carrier.carriesUdp && (secondCarrier?.carriesUdp ?: true)
+
+    /** True for the engine running as a solo carrier in a race rather than on the interface. */
+    val racesEngine: Boolean get() = carrier == Carrier.AETHER && secondCarrier == null && this != AETHER
 
     /**
-     * What a win means for the next plan on that network: any Aether route
-     * sends it down the direct path first.
-     *
-     * Not what is remembered. [RouteMemory] keeps the route itself, because the
-     * framing and the tactic that got out are what the direct path has to
-     * repeat -- see [AutoPlanner.engineConfig].
+     * What a win means for the next plan on that network: any solo Aether route
+     * sends it down the direct path first. Mixed chains keep their own identity.
      */
-    val plannedAs: AutoRoute get() = if (carrier == Carrier.AETHER) AETHER else this
+    val plannedAs: AutoRoute get() = if (carrier == Carrier.AETHER && secondCarrier == null) AETHER else this
 
     companion object {
         fun fromWire(name: String?): AutoRoute? = entries.firstOrNull { it.wireName == name }
@@ -136,6 +178,12 @@ enum class AutoRoute(
             return when (json.optString("transport")) {
                 "h2" -> when {
                     json.optString("ipScan") == "v6" -> AETHER_H2_IPV6
+                    json.optString("ipScan") == "v4" -> AETHER_H2_IPV4
+                    json.optString("helloShape") == "header-split" &&
+                        json.optString("masqueSni") == "speed.cloudflare.com" -> AETHER_H2_CLEAN_SNI
+                    json.optString("helloShape") == "records" &&
+                        json.optString("noize") == "aggressive" &&
+                        json.optBoolean("disableGrease") -> AETHER_H2_AGGRESSIVE
                     json.optString("helloShape") == "records" -> AETHER_H2_RECORDS
                     json.optString("helloShape") == "compact" -> AETHER_H2_COMPACT
                     json.optString("helloShape") == "header-split" -> AETHER_H2_HEADER_SPLIT
@@ -145,10 +193,10 @@ enum class AutoRoute(
                     else -> AETHER_H2_FULL
                 }
                 "h3" -> if (json.optBoolean("encryptedHello")) AETHER_H3_ECH else AETHER_H3_QUICK
+                "wg" -> if (json.optString("noize") == "aggressive") AETHER_WG else AETHER_AS_SET
+                "wiw" -> if (json.optString("noize") == "aggressive") AETHER_WIW else AETHER_AS_SET
                 "mim" -> AETHER_MIM
                 "wom" -> AETHER_WOM
-                // WireGuard or WARP-in-WARP, which the race only ever runs as
-                // the user set them.
                 else -> AETHER_AS_SET
             }
         }
@@ -171,6 +219,9 @@ sealed interface AutoStep {
 
     /** Routes tried side by side; the first one to carry traffic wins. */
     data class Race(val lanes: List<Lane>) : AutoStep
+
+    /** Last-resort direct connection through the user's configured Exit Chain nodes. */
+    data class DirectExitChain(val budgetMs: Long) : AutoStep
 }
 
 /**
@@ -224,6 +275,14 @@ data class AutoOptions(
     val allowIpv6: Boolean = true,
     /** Optional pre-flight ISP fingerprint used solely to reorder rungs and pick a working ECH DNS. */
     val preFlight: NetworkPreFlightHint? = null,
+    /** False when `psiphon_server_entries.txt` is missing from this build. */
+    val psiphonAvailable: Boolean = true,
+    /** True when the user deployed/selected a Cloudflare Worker and Xray is present. */
+    val hasWorker: Boolean = false,
+    /** True when an existing Aether identity exists on disk (required when Aether is hop 2). */
+    val hasAetherIdentity: Boolean = false,
+    /** True when the user configured Exit Chain subscription/manual nodes. */
+    val hasExitChainNodes: Boolean = false,
 )
 
 /**
@@ -355,21 +414,25 @@ object AutoPlanner {
                 is AutoStep.Race -> step.lanes.maxOfOrNull { lane ->
                     lane.startAfterMs + lane.routes.sumOf { budgetMs(it) }
                 } ?: 0L
+                is AutoStep.DirectExitChain -> step.budgetMs
             }
         }
 
+    fun mixedChainRoutes(options: AutoOptions): List<AutoRoute> {
+        if (!options.wholeDevice || !options.chainAvailable) return emptyList()
+        return buildList {
+            if (options.psiphonAvailable) add(AutoRoute.CHAIN_AETHER_PSIPHON)
+            if (options.psiphonAvailable && options.hasAetherIdentity) add(AutoRoute.CHAIN_PSIPHON_AETHER)
+            add(AutoRoute.CHAIN_AETHER_TOR)
+            if (options.psiphonAvailable) add(AutoRoute.CHAIN_PSIPHON_TOR)
+            if (options.psiphonAvailable && options.transportsAvailable) add(AutoRoute.CHAIN_TOR_PSIPHON)
+            if (options.transportsAvailable && options.hasAetherIdentity) add(AutoRoute.CHAIN_TOR_AETHER)
+        }
+    }
+
     fun plan(remembered: AutoRoute?, options: AutoOptions): List<AutoStep> {
         val offered = offeredRoutes(options)
-        // A route remembered from a build or a setup that can no longer offer
-        // it -- bridges since deleted, say -- is a memory of nothing.
         val known = remembered?.plannedAs?.takeIf { it in offered }
-        // Going first is a bet that costs ENGINE_REMEMBERED_MS when it loses,
-        // and it used to be placed on evidence that never expired: the engine
-        // connecting once, anywhere, set a flag for the life of the install. A
-        // phone that had connected at home then opened every session on a
-        // filtered mobile network by waiting two and a half minutes for a
-        // tunnel that network does not carry -- twice, once per pass -- before
-        // trying anything that would have worked.
         val aetherLikely = !options.engineFailedHere &&
             (known == AutoRoute.AETHER || (known == null && options.engineWorkedBefore))
 
@@ -381,28 +444,47 @@ object AutoPlanner {
         }
 
         val aether = aetherLane(options, remembered)
-        val tor = offered.filter { it.carrier == Carrier.TOR }
-        val psiphon = listOf(AutoRoute.PSIPHON)
-        val race = if (known?.carrier == Carrier.TOR) {
-            // Tor worked here, so it goes at once; Psiphon, which evidently did
-            // not, after it.
+        val tor = offered.filter { it.carrier == Carrier.TOR && !it.isChain }
+        val psiphon = if (options.psiphonAvailable) listOf(AutoRoute.PSIPHON) else emptyList()
+        val worker = if (options.hasWorker) listOf(AutoRoute.WORKER) else emptyList()
+        val mixed = mixedChainRoutes(options)
+
+        val soloRace = if (known?.carrier == Carrier.TOR && !known.isChain) {
             AutoStep.Race(
-                listOf(
-                    Lane(listOfNotNull(known) + tor.filter { it != known }, 0L),
+                listOfNotNull(
+                    Lane(listOf(known) + tor.filter { it != known }, 0L),
                     Lane(aether, 0L),
-                    Lane(psiphon, SECOND_LANE_AFTER_MS),
+                    worker.takeIf { it.isNotEmpty() }?.let { Lane(it, 0L) },
+                    psiphon.takeIf { it.isNotEmpty() }?.let { Lane(it, SECOND_LANE_AFTER_MS) },
                 ),
             )
         } else {
             AutoStep.Race(
-                listOf(Lane(aether, 0L), Lane(psiphon, 0L), Lane(tor, SECOND_LANE_AFTER_MS))
-                    .filter { it.routes.isNotEmpty() },
+                listOf(
+                    Lane(aether, 0L),
+                    Lane(worker, 0L),
+                    Lane(psiphon, 0L),
+                    Lane(tor, SECOND_LANE_AFTER_MS),
+                ).filter { it.routes.isNotEmpty() },
             )
         }
-        return if (aetherLikely) {
-            listOf(AutoStep.Engine(ENGINE_REMEMBERED_MS, deep = false), race)
-        } else {
-            listOf(race)
+
+        return buildList {
+            if (known == AutoRoute.EXIT_CHAIN_DIRECT && options.hasExitChainNodes) {
+                add(AutoStep.DirectExitChain(budgetMs(AutoRoute.EXIT_CHAIN_DIRECT)))
+            } else if (known != null && known.isChain && known in mixed) {
+                add(AutoStep.Race(listOf(Lane(listOf(known), 0L))))
+            } else if (aetherLikely) {
+                add(AutoStep.Engine(ENGINE_REMEMBERED_MS, deep = false))
+            }
+            add(soloRace)
+            val remainingMixed = if (known != null && known.isChain) mixed.filterNot { it == known } else mixed
+            if (remainingMixed.isNotEmpty()) {
+                add(AutoStep.Race(listOf(Lane(remainingMixed, 0L))))
+            }
+            if (options.hasExitChainNodes && known != AutoRoute.EXIT_CHAIN_DIRECT) {
+                add(AutoStep.DirectExitChain(budgetMs(AutoRoute.EXIT_CHAIN_DIRECT)))
+            }
         }
     }
 
@@ -453,19 +535,16 @@ object AutoPlanner {
         val recovery = listOf(
             AutoRoute.AETHER_H2_RECORDS,
             AutoRoute.AETHER_H2_HEADER_SPLIT,
+            AutoRoute.AETHER_H2_CLEAN_SNI,
+            AutoRoute.AETHER_H2_AGGRESSIVE,
             AutoRoute.AETHER_H2_COMPACT,
+            AutoRoute.AETHER_H2_IPV4,
         ) + listOf(AutoRoute.AETHER_H2_IPV6).filter { options.allowIpv6 }
+        val altProtocols = listOf(AutoRoute.AETHER_WG, AutoRoute.AETHER_WIW)
         val lane = if (options.engineCanSearchDeeper) {
             plain + listOf(AutoRoute.AETHER_H2_RECORDS) + tactics + recovery.drop(1) +
-                listOf(AutoRoute.AETHER_WOM, AutoRoute.AETHER_H2_FULL, AutoRoute.AETHER_MIM)
+                altProtocols + listOf(AutoRoute.AETHER_WOM, AutoRoute.AETHER_H2_FULL, AutoRoute.AETHER_MIM)
         } else {
-            // A transport the user fixed -- WireGuard, say -- leads, searched
-            // as they set it: it is what they have said about their network.
-            // It used to be the whole lane, which on a network that blocks it
-            // left the engine nothing else to try. The MASQUE rungs follow,
-            // plain and carrying their tactics; the long searches are left
-            // out, the fixed transport having had one, so that a round still
-            // fits inside the search with the direct engine's step before it.
             listOf(AutoRoute.AETHER_AS_SET) + plain + tactics + recovery
         }
         val withPreFlight = reorderForPreFlight(
@@ -490,40 +569,57 @@ object AutoPlanner {
         var ordered = lane
         val evasions = hint.workingEvasions.toSet()
 
-        if (hint.antiFragTrap && ("rec_hdr_split" in evasions || "split_5b" in evasions) &&
-            AutoRoute.AETHER_H2_HEADER_SPLIT in ordered
-        ) {
-            ordered = listOf(AutoRoute.AETHER_H2_HEADER_SPLIT) +
-                ordered.filterNot { it == AutoRoute.AETHER_H2_HEADER_SPLIT }
-        } else if (hint.sniResetConfirmed && ("rec_split_2" in evasions || "rec_split_5" in evasions) &&
-            AutoRoute.AETHER_H2_RECORDS in ordered
-        ) {
+        if (hint.antiFragTrap && ("rec_hdr_split" in evasions || "split_5b" in evasions)) {
+            val promoted = listOf(AutoRoute.AETHER_H2_HEADER_SPLIT, AutoRoute.AETHER_H2_CLEAN_SNI)
+                .filter { it in ordered }
+            if (promoted.isNotEmpty()) {
+                ordered = promoted + ordered.filterNot { it in promoted }
+            }
+        } else if (hint.sniResetConfirmed && ("rec_split_2" in evasions || "rec_split_5" in evasions)) {
+            val promoted = listOf(AutoRoute.AETHER_H2_CLEAN_SNI, AutoRoute.AETHER_H2_RECORDS)
+                .filter { it in ordered }
             val quickIdx = ordered.indexOf(AutoRoute.AETHER_H2_QUICK)
-            val recIdx = ordered.indexOf(AutoRoute.AETHER_H2_RECORDS)
-            if (quickIdx >= 0 && recIdx > quickIdx) {
-                val without = ordered.filterNot { it == AutoRoute.AETHER_H2_RECORDS }
+            if (promoted.isNotEmpty() && quickIdx >= 0) {
+                val without = ordered.filterNot { it in promoted }
                 val insertAt = without.indexOf(AutoRoute.AETHER_H2_QUICK).coerceAtLeast(0)
-                ordered = without.take(insertAt) + AutoRoute.AETHER_H2_RECORDS + without.drop(insertAt)
+                ordered = without.take(insertAt) + promoted + without.drop(insertAt)
             }
         }
 
         if (hint.quicBlocked && !rememberedIsH3) {
-            val h3Routes = setOf(AutoRoute.AETHER_H3_QUICK, AutoRoute.AETHER_H3_ECH)
+            val udpRoutes = setOf(
+                AutoRoute.AETHER_H3_QUICK,
+                AutoRoute.AETHER_H3_ECH,
+                AutoRoute.AETHER_WG,
+                AutoRoute.AETHER_WIW,
+            )
             val h2Tactics = setOf(
                 AutoRoute.AETHER_H2_QUICK,
                 AutoRoute.AETHER_H2_HEADER_SPLIT,
+                AutoRoute.AETHER_H2_CLEAN_SNI,
                 AutoRoute.AETHER_H2_RECORDS,
                 AutoRoute.AETHER_H2_FRAGMENT,
                 AutoRoute.AETHER_H2_ECH,
+                AutoRoute.AETHER_H2_AGGRESSIVE,
                 AutoRoute.AETHER_H2_COMPACT,
+                AutoRoute.AETHER_H2_IPV4,
             )
-            val extractedH3 = ordered.filter { it in h3Routes }
-            if (extractedH3.isNotEmpty()) {
-                val withoutH3 = ordered.filterNot { it in h3Routes }
-                val lastH2Idx = withoutH3.indexOfLast { it in h2Tactics }
+            val extractedUdp = ordered.filter { it in udpRoutes }
+            if (extractedUdp.isNotEmpty()) {
+                val withoutUdp = ordered.filterNot { it in udpRoutes }
+                val lastH2Idx = withoutUdp.indexOfLast { it in h2Tactics }
                 if (lastH2Idx >= 0) {
-                    ordered = withoutH3.take(lastH2Idx + 1) + extractedH3 + withoutH3.drop(lastH2Idx + 1)
+                    ordered = withoutUdp.take(lastH2Idx + 1) + extractedUdp + withoutUdp.drop(lastH2Idx + 1)
                 }
+            }
+        } else if (!hint.quicBlocked && hint.sniResetConfirmed && !rememberedIsH3) {
+            // UDP/QUIC is open while TCP SNI is reset: prefer QUIC/WG ahead of heavy TCP workarounds.
+            val fastUdp = listOf(AutoRoute.AETHER_H3_QUICK, AutoRoute.AETHER_WG).filter { it in ordered }
+            val heavyIdx = ordered.indexOf(AutoRoute.AETHER_H2_AGGRESSIVE)
+            if (fastUdp.isNotEmpty() && heavyIdx >= 0) {
+                val without = ordered.filterNot { it in fastUdp }
+                val insertAt = without.indexOf(AutoRoute.AETHER_H2_AGGRESSIVE).coerceAtLeast(0)
+                ordered = without.take(insertAt) + fastUdp + without.drop(insertAt)
             }
         }
         return ordered
@@ -599,6 +695,11 @@ object AutoPlanner {
                 json.put("helloShape", route.helloShape.orEmpty())
             }
             route.engineIpScan?.let { json.put("ipScan", it) }
+            route.noizeProfile?.let { json.put("noize", it) }
+            route.disableGrease?.let { json.put("disableGrease", it) }
+            if (route.masqueSni != null && json.optString("masqueSni").isBlank()) {
+                json.put("masqueSni", route.masqueSni)
+            }
             route.fragmentTls?.let { json.put("fragmentTls", it) }
             route.encryptedHello?.let { enabled ->
                 json.put("encryptedHello", enabled)
@@ -653,45 +754,44 @@ object AutoPlanner {
         add(AutoRoute.AETHER)
         if (!options.wholeDevice || !options.chainAvailable) return@buildList
         addAll(aetherLane(options))
-        add(AutoRoute.PSIPHON)
+        if (options.hasWorker) add(AutoRoute.WORKER)
+        if (options.psiphonAvailable) add(AutoRoute.PSIPHON)
         if (options.transportsAvailable) {
             if (options.hasCustomBridges) add(AutoRoute.TOR_CUSTOM)
             add(AutoRoute.TOR_SNOWFLAKE)
             add(AutoRoute.TOR_OBFS4)
         }
         add(AutoRoute.TOR_DIRECT)
+        addAll(mixedChainRoutes(options))
+        if (options.hasExitChainNodes) add(AutoRoute.EXIT_CHAIN_DIRECT)
     }
 
-    /**
-     * How long one route gets before it counts as failed.
-     *
-     * Recovery discovery uses 12 s quick; full searches retain 120 s balanced
-     * -- plus registration and the connect after the search. Psiphon keeps
-     * tunnel-core's own window: it races a dozen protocols and, on a first run
-     * with no tactics stored, needs them to open its in-proxy path at all.
-     * Tor gets less than when chosen by hand, because here it is one of
-     * several things being tried; direct Tor least of all, since where it is
-     * blocked it is blocked at once.
-     */
     fun budgetMs(route: AutoRoute): Long = when (route) {
         AutoRoute.AETHER -> ENGINE_QUICK_MS
-        AutoRoute.AETHER_H3_QUICK, AutoRoute.AETHER_H2_QUICK -> 45_000L
-        // A tactic rung is a different handshake, not a deeper search, so it
-        // costs what a quick rung costs.
-        AutoRoute.AETHER_H2_FRAGMENT, AutoRoute.AETHER_H3_ECH, AutoRoute.AETHER_H2_ECH,
-        AutoRoute.AETHER_H2_RECORDS, AutoRoute.AETHER_H2_COMPACT, AutoRoute.AETHER_H2_IPV6 -> 45_000L
+        AutoRoute.AETHER_H3_QUICK, AutoRoute.AETHER_H2_QUICK, AutoRoute.AETHER_H2_ECH -> 45_000L
         AutoRoute.AETHER_H2_HEADER_SPLIT -> 30_000L
-        AutoRoute.AETHER_WOM -> 120_000L
-        AutoRoute.AETHER_H2_FULL -> 180_000L
-        // An outer tunnel, then up to six inner handshakes at twelve seconds
-        // each. The search for the outer edge is the quick one, so this is
-        // mostly the inner tries.
-        AutoRoute.AETHER_MIM -> 180_000L
-        AutoRoute.AETHER_AS_SET -> 300_000L
+        AutoRoute.AETHER_H2_FRAGMENT,
+        AutoRoute.AETHER_H3_ECH,
+        AutoRoute.AETHER_H2_RECORDS,
+        AutoRoute.AETHER_H2_CLEAN_SNI, AutoRoute.AETHER_H2_AGGRESSIVE,
+        AutoRoute.AETHER_H2_COMPACT, AutoRoute.AETHER_H2_IPV4, AutoRoute.AETHER_H2_IPV6,
+        AutoRoute.AETHER_WG, AutoRoute.AETHER_WIW -> 20_000L
+        AutoRoute.AETHER_WOM -> 25_000L
+        AutoRoute.AETHER_MIM -> 90_000L
+        AutoRoute.AETHER_H2_FULL -> 150_000L
+        AutoRoute.AETHER_AS_SET -> 150_000L
+        AutoRoute.WORKER -> 45_000L
         AutoRoute.PSIPHON -> 330_000L
-        AutoRoute.TOR_CUSTOM, AutoRoute.TOR_SNOWFLAKE -> 180_000L
-        AutoRoute.TOR_OBFS4 -> 150_000L
-        AutoRoute.TOR_DIRECT -> 90_000L
+        AutoRoute.TOR_CUSTOM, AutoRoute.TOR_SNOWFLAKE -> 120_000L
+        AutoRoute.TOR_OBFS4 -> 100_000L
+        AutoRoute.TOR_DIRECT -> 60_000L
+        AutoRoute.CHAIN_AETHER_PSIPHON,
+        AutoRoute.CHAIN_PSIPHON_AETHER,
+        AutoRoute.CHAIN_AETHER_TOR,
+        AutoRoute.CHAIN_PSIPHON_TOR,
+        AutoRoute.CHAIN_TOR_PSIPHON,
+        AutoRoute.CHAIN_TOR_AETHER -> 35_000L
+        AutoRoute.EXIT_CHAIN_DIRECT -> 30_000L
     }
 }
 

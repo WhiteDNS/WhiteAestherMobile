@@ -97,4 +97,43 @@ class NetworkPreFlightTest {
         val lastH2 = profiles.indexOfLast { it.transport == TunnelProtocol.H2 }
         assertTrue(firstH3 > lastH2)
     }
+
+    @Test
+    fun mixedChainsRespectIdentityPsiphonAndTransportGuards() {
+        val bare = everything.copy(psiphonAvailable = false, transportsAvailable = false, hasAetherIdentity = false)
+        assertEquals(listOf(AutoRoute.CHAIN_AETHER_TOR), AutoPlanner.mixedChainRoutes(bare))
+
+        val full = everything.copy(psiphonAvailable = true, transportsAvailable = true, hasAetherIdentity = true, hasWorker = true, hasExitChainNodes = true)
+        val mixed = AutoPlanner.mixedChainRoutes(full)
+        assertEquals(6, mixed.size)
+        assertTrue(AutoRoute.CHAIN_PSIPHON_AETHER in mixed)
+        assertTrue(AutoRoute.CHAIN_TOR_AETHER in mixed)
+        assertTrue(AutoRoute.WORKER in AutoPlanner.offeredRoutes(full))
+        assertTrue(AutoRoute.EXIT_CHAIN_DIRECT in AutoPlanner.offeredRoutes(full))
+
+        // Absolute worst-case pass stays strictly within the 15-minute ceiling.
+        val worst = AutoPlanner.longestPassMs(AutoRoute.AETHER, full)
+        assertTrue("worst pass ${worst / 1000}s exceeded 900s", worst <= 900_000L)
+    }
+
+    @Test
+    fun rememberedMixedChainAndExitChainGoFirst() {
+        val full = everything.copy(psiphonAvailable = true, transportsAvailable = true, hasAetherIdentity = true, hasExitChainNodes = true)
+        val chainPlan = AutoPlanner.plan(AutoRoute.CHAIN_AETHER_PSIPHON, full)
+        val firstStep = chainPlan.first() as AutoStep.Race
+        assertEquals(listOf(AutoRoute.CHAIN_AETHER_PSIPHON), firstStep.lanes.single().routes)
+        assertTrue(chainPlan.last() is AutoStep.DirectExitChain)
+
+        val exitPlan = AutoPlanner.plan(AutoRoute.EXIT_CHAIN_DIRECT, full)
+        assertTrue(exitPlan.first() is AutoStep.DirectExitChain)
+    }
+
+    @Test
+    fun quicOpenWithSniResetPromotesUdpBeforeHeavyTcpWorkarounds() {
+        val hint = NetworkPreFlightHint(quicBlocked = false, sniResetConfirmed = true)
+        val lane = AutoPlanner.aetherLane(everything.copy(preFlight = hint))
+        val heavyIdx = lane.indexOf(AutoRoute.AETHER_H2_AGGRESSIVE)
+        assertTrue(lane.indexOf(AutoRoute.AETHER_H3_QUICK) < heavyIdx)
+        assertTrue(lane.indexOf(AutoRoute.AETHER_WG) < heavyIdx)
+    }
 }

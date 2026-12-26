@@ -27,6 +27,7 @@ import com.whitedns.whiteaesther.core.NetworkDiagnostics
 import com.whitedns.whiteaesther.core.AetherCarrierClient
 import com.whitedns.whiteaesther.core.CarrierClient
 import com.whitedns.whiteaesther.core.CarrierStage
+import com.whitedns.whiteaesther.core.ChainedCarrierClient
 import com.whitedns.whiteaesther.core.PsiphonClient
 import com.whitedns.whiteaesther.core.PsiphonConfig
 import com.whitedns.whiteaesther.core.TorClient
@@ -697,6 +698,10 @@ class AetherVpnService : VpnService() {
                     runAutoRace(step, requestedConfig, mode, chainSettings, splitTunnel, sessionGeneration)
                     return
                 }
+                is AutoStep.DirectExitChain -> {
+                    runAutoDirectExitChain(requestedConfig, mode, chainSettings, splitTunnel, sessionGeneration, step.budgetMs)
+                    return
+                }
                 is AutoStep.Engine -> {
                     carrier = Carrier.AETHER
                     secondCarrier = null
@@ -1342,6 +1347,9 @@ class AetherVpnService : VpnService() {
                     markHop(hop, CarrierStage.FAILED)
                     val reason = hopFailure(hop, withCarrierHint(error.message ?: sayNow(R.string.err_carrier_failed)))
                     EngineLog.record(LogLevel.ERROR, "carrier", reason)
+                    // Prevent watchHop() from scheduling a second overlapping reconnect
+                    // when stopCarrier() tears down an earlier hop that succeeded.
+                    collapsedAttempt = attempt
                     stopCarrier()
                     runCatching { tun.close() }
                     if (sessionGeneration != generation) return
@@ -1518,6 +1526,7 @@ class AetherVpnService : VpnService() {
             lane.routes.joinToString(", ") { it.wireName } +
                 if (lane.startAfterMs > 0) " from ${lane.startAfterMs / 1_000}s" else ""
         }
+        is AutoStep.DirectExitChain -> "direct exit chain for ${step.budgetMs / 1_000}s"
     }
 
     /**
@@ -1747,6 +1756,14 @@ class AetherVpnService : VpnService() {
 
     private fun autoOptions(mode: EngineMode): AutoOptions {
         val libraries = File(applicationInfo.nativeLibraryDir)
+        val psiphonAvailable = runCatching {
+            assets.open(PsiphonConfig.SERVER_ENTRIES_ASSET).use { true }
+        }.getOrDefault(false)
+        val hasWorker = runCatching {
+            JSONObject(baseConfigJson ?: "{}").optJSONObject("worker") != null
+        }.getOrDefault(false) && File(libraries, "libwhiteaesther_xray.so").let { it.isFile && it.canExecute() }
+        val hasAetherIdentity = File(filesDir, "aether.toml").let { it.isFile && it.length() > 0L }
+        val hasExitChainNodes = ChainSettings.decode(chainJson).let { it.enabled && it.hasNodes }
         return AutoOptions(
             wholeDevice = mode == EngineMode.TUN,
             chainAvailable = chain.isAvailable,
@@ -1773,6 +1790,10 @@ class AetherVpnService : VpnService() {
                 System.currentTimeMillis(),
             ),
             preFlight = autoPreFlight,
+            psiphonAvailable = psiphonAvailable,
+            hasWorker = hasWorker,
+            hasAetherIdentity = hasAetherIdentity,
+            hasExitChainNodes = hasExitChainNodes,
         )
     }
 
@@ -1857,10 +1878,7 @@ class AetherVpnService : VpnService() {
             }
 
             carrier = winner.route.carrier
-            secondCarrier = null
-            // For the engine, what it actually ran with. A rung that carries
-            // no tactic leaves the user's own in place, and whichever one got
-            // out is what the next connect here has to repeat.
+            secondCarrier = winner.route.secondCarrier
             val winningEngineConfig = (winner.client as? AetherCarrierClient)?.preparedConfig
                 ?: raceEngineConfig(winner.route)
             autoRunningRoute = if (winner.route.racesEngine) {
@@ -1868,28 +1886,38 @@ class AetherVpnService : VpnService() {
             } else {
                 winner.route
             }
-            // The framing that got Aether out, so the direct engine starts on
-            // it next time -- the memory sends that connect to the direct path.
             if (winner.route.racesEngine) rememberWorkingTransport(winningEngineConfig)
             startedHops.clear()
-            startedHops += carrier to winner.client
             hopStages.clear()
-            hopStages[carrier] = CarrierStage.CONNECTED
+            val chained = winner.client as? ChainedCarrierClient
+            if (chained != null) {
+                chained.activeHops.forEach { (hopCarrier, hopClient) ->
+                    startedHops += hopCarrier to hopClient
+                    hopStages[hopCarrier] = CarrierStage.CONNECTED
+                }
+            } else {
+                startedHops += carrier to winner.client
+                hopStages[carrier] = CarrierStage.CONNECTED
+            }
             val attempt = newHopAttempt()
             EngineLog.record(
                 LogLevel.INFO,
                 "auto",
                 "${winner.route.wireName} carries traffic; routing the interface into 127.0.0.1:${winner.port}",
             )
-            watchHop(carrier, winner.client, configJson, mode, sessionGeneration, attempt)
-            buyIdentityBehind(carrier, winner.port, sessionGeneration)
+            startedHops.forEach { (hopCarrier, hopClient) ->
+                watchHop(hopCarrier, hopClient, configJson, mode, sessionGeneration, attempt)
+            }
+            if (!winner.route.isChain) {
+                buyIdentityBehind(carrier, winner.port, sessionGeneration)
+            }
             publish(EngineStatus(EngineStage.CONNECTING, mode, null, sayNow(R.string.status_starting_chain)))
 
             val failure = withContext(Dispatchers.IO) {
                 chain.startCarrier(
                     settings = chainSettings,
                     socksPort = winner.port,
-                    udp = carrier.carriesUdp,
+                    udp = winner.route.effectiveCarriesUdp,
                     tun = handoff,
                     auth = winner.client.socksAuth,
                 )
@@ -1912,13 +1940,72 @@ class AetherVpnService : VpnService() {
                     withContext(Dispatchers.IO) { chain.collectEvents() }
                 }
             }
+            val label = if (winner.route.isChain) pathLabel() else sayNow(carrier.label)
             reportConnected(
                 mode,
                 null,
-                sayNow(R.string.status_carrier_carries, sayNow(carrier.label)),
+                sayNow(R.string.status_carrier_carries, label),
                 carrierSocksPort = winner.port,
                 postQuantum = winner.client.state.value.postQuantum,
             )
+            awaitCancellation()
+        } finally {
+            handoff.close()
+        }
+    }
+
+    private suspend fun runAutoDirectExitChain(
+        configJson: String,
+        mode: EngineMode,
+        chainSettings: ChainSettings,
+        splitTunnel: SplitTunnel,
+        sessionGeneration: Long,
+        budgetMs: Long,
+    ) {
+        sessionCancellable = true
+        if (mode != EngineMode.TUN || !chain.isAvailable || !chainSettings.enabled || !chainSettings.hasNodes) {
+            finishStep(sessionGeneration, mode, "direct exit chain unavailable")
+            return
+        }
+        if (prepare(this) != null) {
+            reportError(mode, sayNow(R.string.err_permission_required))
+            finishIfCurrent(sessionGeneration)
+            return
+        }
+        val tun = establishTun("", "", forChain = true, transport = "exit-chain", splitTunnel = splitTunnel)
+        if (tun == null) {
+            finishStep(sessionGeneration, mode, sayNow(R.string.err_no_interface))
+            return
+        }
+        val handoff = trackTunnel(tun)
+        try {
+            autoRunningRoute = AutoRoute.EXIT_CHAIN_DIRECT
+            publish(EngineStatus(EngineStage.CONNECTING, mode, message = sayNow(R.string.status_starting_chain)))
+            var startFailure: String? = null
+            val completed = withTimeoutOrNull(budgetMs) {
+                startFailure = withContext(Dispatchers.IO) {
+                    chain.start(
+                        settings = chainSettings.copy(throughTunnel = false),
+                        socksPort = null,
+                        tun = handoff,
+                    )
+                }
+                true
+            } != null
+            val failure = if (!completed) "direct exit chain timed out" else startFailure
+            if (sessionGeneration != generation) {
+                runCatching { chain.stop() }
+                return
+            }
+            if (failure != null) {
+                EngineLog.record(LogLevel.WARN, "auto", "exit-chain-direct: $failure")
+                runCatching { chain.stop() }
+                finishStep(sessionGeneration, mode, failure)
+                return
+            }
+            carrier = Carrier.PROXY
+            secondCarrier = null
+            reportConnected(mode, null, sayNow(R.string.status_carrier_carries, sayNow(Carrier.PROXY.label)))
             awaitCancellation()
         } finally {
             handoff.close()
@@ -2078,7 +2165,12 @@ class AetherVpnService : VpnService() {
             }
             if (sessionGeneration != generation) return null
             EngineLog.record(LogLevel.INFO, "auto", "${route.wireName} is up; checking that traffic gets through")
-            if (!CarrierProbe.works(port, auth = client.socksAuth)) {
+            val probeTargets = if (route.carrier == Carrier.WORKER) {
+                listOf("www.google.com", "www.wikipedia.org")
+            } else {
+                listOf("www.cloudflare.com", "www.google.com")
+            }
+            if (!CarrierProbe.works(port, targets = probeTargets, auth = client.socksAuth)) {
                 EngineLog.record(
                     LogLevel.WARN,
                     "auto",
@@ -2106,23 +2198,64 @@ class AetherVpnService : VpnService() {
         }
     }
 
-    private fun autoClient(route: AutoRoute): CarrierClient = when (route.carrier) {
-        Carrier.WORKER, Carrier.PROXY -> error("User-managed connections are not automatic carrier candidates")
-        // Any exit country. One the user picked by hand is a restriction on
-        // where Psiphon may go, and Automatic is for not having to choose.
-        Carrier.PSIPHON -> PsiphonClient(this, "", 0).also { psiphonClient = it }
-        Carrier.TOR -> TorClient(this, route.torBridge ?: TorBridge.NONE, torBridges, 0)
-            .also { torClient = it }
-        // The engine as a carrier: proxy mode, its listener behind the race's
-        // interface like the others. The direct route never gets here -- it
-        // runs on the interface in a step of its own, and AutoPlannerTest
-        // holds the plan to that.
-        Carrier.AETHER -> {
-            check(route.racesEngine) { "the direct engine is not raced" }
-            AetherCarrierClient(serviceScope, carrierEngineConfig(raceEngineConfig(route), 0)) { config, budget ->
-                com.whitedns.whiteaesther.core.prepareEndpointEngine(this, config, budget)
+    private fun autoClient(route: AutoRoute): CarrierClient {
+        if (route.isChain) {
+            val second = route.secondCarrier!!
+            val base = AutoPlanner.automaticBase(baseConfigJson ?: "{}")
+            val hop1Tactic = when {
+                autoPreFlight?.antiFragTrap == true -> AutoRoute.AETHER_H2_HEADER_SPLIT
+                autoPreFlight?.sniResetConfirmed == true -> AutoRoute.AETHER_H2_CLEAN_SNI
+                else -> AutoRoute.AETHER_H2_RECORDS
             }
-                .also { aetherCarrier = it }
+            return ChainedCarrierClient(
+                hop1Carrier = route.carrier,
+                hop1Factory = {
+                    when (route.carrier) {
+                        Carrier.AETHER -> AetherCarrierClient(
+                            serviceScope,
+                            carrierEngineConfig(AutoPlanner.engineConfig(base, hop1Tactic, deep = false, preFlight = autoPreFlight), 0),
+                        ) { config, budget ->
+                            com.whitedns.whiteaesther.core.prepareEndpointEngine(this, config, budget)
+                        }
+                        Carrier.PSIPHON -> PsiphonClient(this, "", 0)
+                        Carrier.TOR -> TorClient(this, route.torBridge ?: TorBridge.SNOWFLAKE, torBridges, 0)
+                        Carrier.WORKER, Carrier.PROXY -> error("unsupported hop 1: ${route.carrier}")
+                    }
+                },
+                hop2Carrier = second,
+                hop2Factory = { upstream ->
+                    when (second) {
+                        Carrier.AETHER -> AetherCarrierClient(
+                            serviceScope,
+                            carrierEngineConfig(base, upstream),
+                        ) { config, budget ->
+                            com.whitedns.whiteaesther.core.prepareEndpointEngine(this, config, budget)
+                        }
+                        Carrier.PSIPHON -> PsiphonClient(this, "", upstream)
+                        Carrier.TOR -> TorClient(this, TorBridge.NONE, torBridges, upstream)
+                        Carrier.WORKER, Carrier.PROXY -> error("unsupported hop 2: $second")
+                    }
+                },
+            )
+        }
+        return when (route.carrier) {
+            Carrier.PROXY -> error("Direct exit chain runs in its own step")
+            Carrier.WORKER -> {
+                val deployment = JSONObject(baseConfigJson ?: "{}").optJSONObject("worker")
+                    ?: error("No Worker deployment configured")
+                WorkerCarrierClient(this, serviceScope, WorkerDeployment.fromJson(deployment))
+                    .also { workerClient = it }
+            }
+            Carrier.PSIPHON -> PsiphonClient(this, "", 0).also { psiphonClient = it }
+            Carrier.TOR -> TorClient(this, route.torBridge ?: TorBridge.NONE, torBridges, 0)
+                .also { torClient = it }
+            Carrier.AETHER -> {
+                check(route.racesEngine) { "the direct engine is not raced" }
+                AetherCarrierClient(serviceScope, carrierEngineConfig(raceEngineConfig(route), 0)) { config, budget ->
+                    com.whitedns.whiteaesther.core.prepareEndpointEngine(this, config, budget)
+                }
+                    .also { aetherCarrier = it }
+            }
         }
     }
 
@@ -2266,6 +2399,10 @@ class AetherVpnService : VpnService() {
 
     /** A route by name, with Tor's bridge beside it: "Tor (Snowflake)". */
     private fun routeLabel(route: AutoRoute): String {
+        val second = route.secondCarrier
+        if (second != null) {
+            return sayNow(route.carrier.label) + sayNow(R.string.carrier_path_join) + sayNow(second.label)
+        }
         val name = sayNow(route.carrier.label)
         val bridge = route.torBridge ?: return name
         return sayNow(R.string.auto_route_with_bridge, name, sayNow(bridge.label))
