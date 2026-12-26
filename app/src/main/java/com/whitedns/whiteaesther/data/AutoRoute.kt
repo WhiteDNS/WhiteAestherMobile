@@ -222,6 +222,8 @@ data class AutoOptions(
      */
     val engineFailedHere: Boolean = false,
     val allowIpv6: Boolean = true,
+    /** Optional pre-flight ISP fingerprint used solely to reorder rungs and pick a working ECH DNS. */
+    val preFlight: NetworkPreFlightHint? = null,
 )
 
 /**
@@ -466,7 +468,65 @@ object AutoPlanner {
             // fits inside the search with the direct engine's step before it.
             listOf(AutoRoute.AETHER_AS_SET) + plain + tactics + recovery
         }
-        return preferredFor(provenFirst(lane, remembered), options.lastEngineFailure)
+        val withPreFlight = reorderForPreFlight(
+            lane = lane,
+            hint = options.preFlight,
+            rememberedIsH3 = remembered?.engineTransport == "h3",
+        )
+        return preferredFor(provenFirst(withPreFlight, remembered), options.lastEngineFailure)
+    }
+
+    /**
+     * Reorders [lane] based on a pre-flight ISP fingerprint without ever
+     * dropping a route. Real connection evidence ([provenFirst], [preferredFor])
+     * runs after this and always takes precedence.
+     */
+    fun reorderForPreFlight(
+        lane: List<AutoRoute>,
+        hint: NetworkPreFlightHint?,
+        rememberedIsH3: Boolean = false,
+    ): List<AutoRoute> {
+        if (hint == null) return lane
+        var ordered = lane
+        val evasions = hint.workingEvasions.toSet()
+
+        if (hint.antiFragTrap && ("rec_hdr_split" in evasions || "split_5b" in evasions) &&
+            AutoRoute.AETHER_H2_HEADER_SPLIT in ordered
+        ) {
+            ordered = listOf(AutoRoute.AETHER_H2_HEADER_SPLIT) +
+                ordered.filterNot { it == AutoRoute.AETHER_H2_HEADER_SPLIT }
+        } else if (hint.sniResetConfirmed && ("rec_split_2" in evasions || "rec_split_5" in evasions) &&
+            AutoRoute.AETHER_H2_RECORDS in ordered
+        ) {
+            val quickIdx = ordered.indexOf(AutoRoute.AETHER_H2_QUICK)
+            val recIdx = ordered.indexOf(AutoRoute.AETHER_H2_RECORDS)
+            if (quickIdx >= 0 && recIdx > quickIdx) {
+                val without = ordered.filterNot { it == AutoRoute.AETHER_H2_RECORDS }
+                val insertAt = without.indexOf(AutoRoute.AETHER_H2_QUICK).coerceAtLeast(0)
+                ordered = without.take(insertAt) + AutoRoute.AETHER_H2_RECORDS + without.drop(insertAt)
+            }
+        }
+
+        if (hint.quicBlocked && !rememberedIsH3) {
+            val h3Routes = setOf(AutoRoute.AETHER_H3_QUICK, AutoRoute.AETHER_H3_ECH)
+            val h2Tactics = setOf(
+                AutoRoute.AETHER_H2_QUICK,
+                AutoRoute.AETHER_H2_HEADER_SPLIT,
+                AutoRoute.AETHER_H2_RECORDS,
+                AutoRoute.AETHER_H2_FRAGMENT,
+                AutoRoute.AETHER_H2_ECH,
+                AutoRoute.AETHER_H2_COMPACT,
+            )
+            val extractedH3 = ordered.filter { it in h3Routes }
+            if (extractedH3.isNotEmpty()) {
+                val withoutH3 = ordered.filterNot { it in h3Routes }
+                val lastH2Idx = withoutH3.indexOfLast { it in h2Tactics }
+                if (lastH2Idx >= 0) {
+                    ordered = withoutH3.take(lastH2Idx + 1) + extractedH3 + withoutH3.drop(lastH2Idx + 1)
+                }
+            }
+        }
+        return ordered
     }
 
     /**
@@ -522,7 +582,12 @@ object AutoPlanner {
      * with no framing of its own -- the user's fixed transport -- is [base]
      * as it stands.
      */
-    fun engineConfig(base: String, route: AutoRoute, deep: Boolean): String {
+    fun engineConfig(
+        base: String,
+        route: AutoRoute,
+        deep: Boolean,
+        preFlight: NetworkPreFlightHint? = null,
+    ): String {
         val transport = route.engineTransport ?: return base
         return runCatching {
             val json = JSONObject(base)
@@ -535,7 +600,12 @@ object AutoPlanner {
             }
             route.engineIpScan?.let { json.put("ipScan", it) }
             route.fragmentTls?.let { json.put("fragmentTls", it) }
-            route.encryptedHello?.let { json.put("encryptedHello", it) }
+            route.encryptedHello?.let { enabled ->
+                json.put("encryptedHello", enabled)
+                if (enabled && json.optString("echDns").isBlank() && !preFlight?.bestEchDns.isNullOrBlank()) {
+                    json.put("echDns", preFlight.bestEchDns)
+                }
+            }
             json.toString()
         }.getOrDefault(base)
     }
@@ -544,7 +614,7 @@ object AutoPlanner {
     fun recoveryAttemptConfig(base: String, options: AutoOptions, remembered: AutoRoute?, attempt: Int): String {
         val lane = aetherLane(options, remembered)
         val route = lane[attempt.coerceAtLeast(0) % lane.size]
-        return engineConfig(automaticBase(base), route, deep = route.fullSearch)
+        return engineConfig(automaticBase(base), route, deep = route.fullSearch, preFlight = options.preFlight)
     }
 
     /**

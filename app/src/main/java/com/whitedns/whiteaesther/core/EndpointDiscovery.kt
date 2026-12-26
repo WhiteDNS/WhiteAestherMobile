@@ -3,6 +3,7 @@ package com.whitedns.whiteaesther.core
 import com.whitedns.whiteaesther.data.AddressFamily
 import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.EndpointMode
+import com.whitedns.whiteaesther.data.NetworkPreFlightHint
 import com.whitedns.whiteaesther.data.ScanStrategy
 import com.whitedns.whiteaesther.data.TlsFragmentMode
 import com.whitedns.whiteaesther.data.TlsOptions
@@ -251,20 +252,36 @@ class EndpointDiscovery(
     }
 
     companion object {
-        fun profiles(settings: AppSettings, first: TunnelProtocol): List<EndpointProbeProfile> {
+        fun profiles(
+            settings: AppSettings,
+            first: TunnelProtocol,
+            preFlight: NetworkPreFlightHint? = null,
+        ): List<EndpointProbeProfile> {
             val base = EndpointProbeProfile.from(settings)
             val protocol = if (settings.transport.isAutomatic) first else settings.transport
             val primary = base.copy(transport = protocol)
             if (protocol !in listOf(TunnelProtocol.H2, TunnelProtocol.H3)) return listOf(primary)
             val sibling = primary.copy(transport = if (protocol == TunnelProtocol.H2) TunnelProtocol.H3 else TunnelProtocol.H2)
             val h2 = primary.copy(transport = TunnelProtocol.H2)
-            return listOf(
-                primary, sibling,
-                h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.RECORDS),
-                h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.HEADER_SPLIT),
+            val headerSplit = h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.HEADER_SPLIT)
+            val recordsSplit = h2.copy(fragmentTls = true, fragmentMode = TlsFragmentMode.RECORDS)
+            val raw = listOf(
+                primary,
+                sibling,
+                if (preFlight?.antiFragTrap == true) headerSplit else recordsSplit,
+                if (preFlight?.antiFragTrap == true) recordsSplit else headerSplit,
                 h2.copy(encryptedHello = true),
                 primary.copy(transport = TunnelProtocol.H3, encryptedHello = true),
             ).distinct()
+            var ordered = raw
+            if (preFlight?.antiFragTrap == true && settings.transport.isAutomatic) {
+                ordered = listOf(headerSplit) + ordered.filterNot { it == headerSplit }
+            }
+            if (preFlight?.quicBlocked == true && settings.transport != TunnelProtocol.H3) {
+                val (h3s, nonH3s) = ordered.partition { it.transport == TunnelProtocol.H3 }
+                ordered = nonH3s + h3s
+            }
+            return ordered
         }
 
         fun rank(results: Collection<EndpointScanResult>): List<EndpointScanResult> = results.sortedWith(

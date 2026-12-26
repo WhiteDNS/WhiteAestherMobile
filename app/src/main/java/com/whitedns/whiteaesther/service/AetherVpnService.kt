@@ -21,7 +21,9 @@ import com.whitedns.whiteaesther.MainActivity
 import com.whitedns.whiteaesther.core.ChainConfig
 import com.whitedns.whiteaesther.core.ChainController
 import com.whitedns.whiteaesther.core.NativeAetherBridge
+import com.whitedns.whiteaesther.core.NativeChainBridge
 import com.whitedns.whiteaesther.core.NativeSocketProtector
+import com.whitedns.whiteaesther.core.NetworkDiagnostics
 import com.whitedns.whiteaesther.core.AetherCarrierClient
 import com.whitedns.whiteaesther.core.CarrierClient
 import com.whitedns.whiteaesther.core.CarrierStage
@@ -38,6 +40,8 @@ import com.whitedns.whiteaesther.data.AutoStep
 import com.whitedns.whiteaesther.data.Carrier
 import com.whitedns.whiteaesther.data.Lane
 import com.whitedns.whiteaesther.data.NetworkKey
+import com.whitedns.whiteaesther.data.NetworkPreFlightHint
+import com.whitedns.whiteaesther.data.PreFlightMemory
 import com.whitedns.whiteaesther.data.RoamAction
 import com.whitedns.whiteaesther.data.Roaming
 import com.whitedns.whiteaesther.data.RouteMemory
@@ -260,6 +264,9 @@ class AetherVpnService : VpnService() {
      * and tactic. The direct engine repeats it; see [autoEngineConfig].
      */
     private var autoRemembered: AutoRoute? = null
+
+    /** Latest pre-flight fingerprint for this automatic connect pass, if any. */
+    private var autoPreFlight: NetworkPreFlightHint? = null
 
     /**
      * How far each carrier has got this pass, in the order the pass tries them.
@@ -581,6 +588,7 @@ class AetherVpnService : VpnService() {
         runCatching { stopCarrier() }
         NativeAetherBridge.stop()
         runCatching { NativeAetherBridge.setSocketProtector(null) }
+        runCatching { NativeChainBridge.setSocketProtector(null) }
         serviceScope.cancel()
         // After the collector is gone, and with the application context rather
         // than this one: without it a widget would keep saying "On" for a
@@ -809,9 +817,9 @@ class AetherVpnService : VpnService() {
                 return
             }
             runCatching {
-                NativeAetherBridge.setSocketProtector(
-                    NativeSocketProtector { fd -> protect(fd) },
-                )
+                val protector = NativeSocketProtector { fd -> protect(fd) }
+                NativeAetherBridge.setSocketProtector(protector)
+                NativeChainBridge.setSocketProtector(protector)
             }.onFailure { error ->
                 reportError(mode, "Socket protection failed: ${error.message}")
                 finishIfCurrent(sessionGeneration)
@@ -1446,6 +1454,7 @@ class AetherVpnService : VpnService() {
                 System.currentTimeMillis(),
             )
             autoRemembered = remembered
+            autoPreFlight = resolvePreFlightHint(remembered)
             val options = autoOptions(mode)
             autoSteps = AutoPlanner.plan(remembered, options)
             autoStages = AutoPlanner.offeredRoutes(options)
@@ -1700,6 +1709,42 @@ class AetherVpnService : VpnService() {
         return false
     }
 
+    private suspend fun resolvePreFlightHint(remembered: AutoRoute?): NetworkPreFlightHint? {
+        val now = System.currentTimeMillis()
+        val storedHints = preferences.getString(AUTO_PREFLIGHT_HINTS, null)
+        PreFlightMemory.recall(storedHints, autoNetworkKey, now)?.let { cached ->
+            EngineLog.record(LogLevel.INFO, "preflight", "cached ${autoNetworkKey}: ${cached.summaryText()}")
+            return cached
+        }
+        val engineFailedHere = RouteMemory.engineFailedRecently(
+            preferences.getString(AUTO_ROUTES, null),
+            autoNetworkKey,
+            now,
+        )
+        // Skip live probing when a proven route already exists for this network
+        // and the engine has not failed here recently.
+        if (remembered != null && !engineFailedHere) return null
+        if (!NetworkDiagnostics.isAvailable()) return null
+        val fresh = withTimeoutOrNull(PREFLIGHT_TIMEOUT_MS) {
+            kotlinx.coroutines.withContext(Dispatchers.IO) {
+                NetworkDiagnostics.runPreFlight(this@AetherVpnService, useSocketProtector = false, nowMs = now)
+                    .getOrNull()
+            }
+        }
+        if (fresh != null) {
+            preferences.edit {
+                putString(
+                    AUTO_PREFLIGHT_HINTS,
+                    PreFlightMemory.remember(storedHints, autoNetworkKey, fresh, now),
+                )
+            }
+            EngineLog.record(LogLevel.INFO, "preflight", "measured ${autoNetworkKey}: ${fresh.summaryText()}")
+        } else {
+            EngineLog.record(LogLevel.DEBUG, "preflight", "skipped or timed out on $autoNetworkKey")
+        }
+        return fresh
+    }
+
     private fun autoOptions(mode: EngineMode): AutoOptions {
         val libraries = File(applicationInfo.nativeLibraryDir)
         return AutoOptions(
@@ -1727,6 +1772,7 @@ class AetherVpnService : VpnService() {
                 autoNetworkKey,
                 System.currentTimeMillis(),
             ),
+            preFlight = autoPreFlight,
         )
     }
 
@@ -1751,7 +1797,7 @@ class AetherVpnService : VpnService() {
             it.engineTransport != null && !step.deep && autoEngineAttempt == 0 &&
                 (it != AutoRoute.AETHER_H2_IPV6 || runCatching { JSONObject(base).optString("ipScan") != "v4" }.getOrDefault(false))
         }
-        if (proven != null) return AutoPlanner.engineConfig(base, proven, deep = false)
+        if (proven != null) return AutoPlanner.engineConfig(base, proven, deep = false, preFlight = autoPreFlight)
         return configForAttempt(base, autoEngineAttempt + if (step.deep) FULL_SEARCH_RUNG else 0)
     }
 
@@ -2090,6 +2136,7 @@ class AetherVpnService : VpnService() {
         AutoPlanner.automaticBase(baseConfigJson ?: "{}"),
         route,
         deep = route.fullSearch,
+        preFlight = autoPreFlight,
     )
 
     /**
@@ -2927,6 +2974,7 @@ class AetherVpnService : VpnService() {
     private fun clearSocketProtector(sessionGeneration: Long) {
         if (sessionGeneration != generation) return
         runCatching { NativeAetherBridge.setSocketProtector(null) }
+        runCatching { NativeChainBridge.setSocketProtector(null) }
     }
 
     private fun reportError(mode: EngineMode?, message: String) {
@@ -3378,6 +3426,10 @@ class AetherVpnService : VpnService() {
 
         /** Which route last carried traffic, per network. See [RouteMemory]. */
         private const val AUTO_ROUTES = "auto_routes"
+
+        /** Short-TTL pre-flight ISP fingerprints per network. See [PreFlightMemory]. */
+        private const val AUTO_PREFLIGHT_HINTS = "auto_preflight_hints"
+        private const val PREFLIGHT_TIMEOUT_MS = 5_500L
 
         /** How long Automatic waits for the phone to have any network at all. */
         private const val NETWORK_WAIT_MS = 600_000L
