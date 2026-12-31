@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -59,6 +60,7 @@ internal fun AetherProfilesScreen(
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val locale = LocalConfiguration.current.locales[0]
     val scope = rememberCoroutineScope()
     var input by remember { mutableStateOf("") }
@@ -84,11 +86,11 @@ internal fun AetherProfilesScreen(
             try {
                 val result = onImport(source)
                 input = ""
-                report = context.getString(R.string.aether_import_result, result.profiles.size, result.skipped)
+                report = resources.getString(R.string.aether_import_result, result.profiles.size, result.skipped)
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                report = context.getString(R.string.aether_import_failed)
+                report = resources.getString(R.string.aether_import_failed)
             } finally {
                 importing = false
             }
@@ -106,7 +108,7 @@ internal fun AetherProfilesScreen(
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                report = context.getString(R.string.aether_profile_change_failed)
+                report = resources.getString(R.string.aether_profile_change_failed)
             } finally {
                 changing = false
             }
@@ -182,10 +184,11 @@ internal fun AetherProfilesScreen(
             }
         }
         if (shared != null) {
-            OutlineButton(stringResource(R.string.aether_export_profile), Modifier.testTag("aether-profile-export")) {
+            val exportTitle = stringResource(R.string.aether_export_profile)
+            OutlineButton(exportTitle, Modifier.testTag("aether-profile-export")) {
                 val send = Intent(Intent.ACTION_SEND).setType("text/plain")
                     .putExtra(Intent.EXTRA_TEXT, shared.toLink())
-                context.startActivity(Intent.createChooser(send, context.getString(R.string.aether_export_profile)))
+                context.startActivity(Intent.createChooser(send, exportTitle))
             }
         }
         if (library.entries.isNotEmpty()) {
