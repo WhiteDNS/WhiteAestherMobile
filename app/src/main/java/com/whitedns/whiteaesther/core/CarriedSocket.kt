@@ -4,6 +4,10 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.cert.CertificateException
+import java.security.cert.CertPathValidatorException
+import javax.net.ssl.SSLPeerUnverifiedException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.SSLSocketFactory
 
@@ -37,6 +41,22 @@ object CarriedSocket {
     /** The response to a request made through a carrier. */
     data class Answer(val status: Int, val body: String)
 
+    internal class ProbeFailure(val stage: String, cause: IOException) : IOException(cause.message, cause) {
+        val kind = when {
+            generateSequence<Throwable>(cause) { it.cause }.any {
+                it is CertificateException || it is CertPathValidatorException || it is SSLPeerUnverifiedException
+            } -> "certificate"
+            cause is SocketTimeoutException -> "timeout"
+            else -> cause.javaClass.simpleName
+        }
+    }
+
+    internal inline fun <T> atStage(stage: String, action: () -> T): T = try {
+        action()
+    } catch (error: IOException) {
+        throw ProbeFailure(stage, error)
+    }
+
     /**
      * Opens a verified TLS session to [host]:[port] through the SOCKS5 proxy on
      * loopback at [socksPort].
@@ -47,25 +67,22 @@ object CarriedSocket {
     fun openTls(host: String, port: Int, socksPort: Int, timeoutMs: Int, auth: SocksAuth? = null): SSLSocket {
         val carried = Socket()
         try {
-            carried.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs)
+            atStage("tcp-loopback") { carried.connect(InetSocketAddress("127.0.0.1", socksPort), timeoutMs) }
             carried.soTimeout = timeoutMs
-            connect(carried, host, port, auth)
-
-            val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
-                .createSocket(carried, host, port, true) as SSLSocket
-            // Names the host for SNI and, with this set, for the certificate
-            // check: a socket layered over an existing connection validates the
-            // chain but not who it belongs to, so without this any valid
-            // certificate for any name would pass.
-            tls.sslParameters = tls.sslParameters.apply {
-                endpointIdentificationAlgorithm = "HTTPS"
-            }
-            tls.startHandshake()
-            return tls
+            atStage("socks-connect") { connect(carried, host, port, auth) }
+            return verifiedTls(carried, host, port)
         } catch (error: Throwable) {
             runCatching { carried.close() }
             throw error
         }
+    }
+
+    internal fun verifiedTls(socket: Socket, host: String, port: Int): SSLSocket = atStage("tls") {
+        val tls = (SSLSocketFactory.getDefault() as SSLSocketFactory)
+            .createSocket(socket, host, port, true) as SSLSocket
+        tls.sslParameters = tls.sslParameters.apply { endpointIdentificationAlgorithm = "HTTPS" }
+        tls.startHandshake()
+        tls
     }
 
     /**
@@ -85,7 +102,15 @@ object CarriedSocket {
         contentType: String? = null,
         body: String? = null,
         auth: SocksAuth? = null,
+        responseLimit: Int? = null,
     ): Answer = openTls(host, HTTPS_PORT, socksPort, timeoutMs, auth).use { tls ->
+        requestOn(tls, host, path, method, contentType, body, responseLimit)
+    }
+
+    internal fun requestOn(
+        tls: SSLSocket, host: String, path: String, method: String = "GET",
+        contentType: String? = null, body: String? = null, responseLimit: Int? = null,
+    ): Answer = atStage("payload") {
         val payload = body?.toByteArray(Charsets.UTF_8)
         val head = buildString {
             append(method).append(' ').append(path).append(" HTTP/1.1").append(CRLF)
@@ -103,7 +128,17 @@ object CarriedSocket {
         payload?.let(tls.outputStream::write)
         tls.outputStream.flush()
 
-        parseAnswer(tls.inputStream.readBytes().toString(Charsets.UTF_8), host)
+        val response = responseLimit?.let { limit ->
+            val bytes = ByteArray(limit)
+            var size = 0
+            while (size < limit) {
+                val read = tls.inputStream.read(bytes, size, limit - size)
+                if (read < 0) break
+                size += read
+            }
+            bytes.decodeToString(endIndex = size)
+        } ?: tls.inputStream.readBytes().toString(Charsets.UTF_8)
+        parseAnswer(response, host)
     }
 
     /**

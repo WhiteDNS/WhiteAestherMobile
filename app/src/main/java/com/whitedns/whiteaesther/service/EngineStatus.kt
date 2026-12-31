@@ -70,6 +70,8 @@ data class EngineStatus(
      * sense of time is what people give up on.
      */
     val searchStartedAtMillis: Long? = null,
+    /** Null outside MASQUE H2/H3, false if MASQUE negotiated a classical group. */
+    val postQuantum: Boolean? = null,
 )
 
 object EngineStatusStore {

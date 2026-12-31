@@ -1,5 +1,10 @@
 package com.whitedns.whiteaesther.ui
 
+import com.whitedns.whiteaesther.data.AetherProfile
+import com.whitedns.whiteaesther.data.AetherProfileChange
+import com.whitedns.whiteaesther.data.AetherProfileImport
+import com.whitedns.whiteaesther.data.AetherProfileLibrary
+
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.selection.selectable
@@ -85,6 +90,7 @@ private enum class Tab(@StringRes val label: Int, val icon: ImageVector) {
 private enum class Destination(val tab: Tab) {
     HOME(Tab.HOME),
     METHOD(Tab.HOME),
+    AETHER_PROFILES(Tab.HOME),
     APPS(Tab.APPS),
     SETTINGS(Tab.SETTINGS),
     ADVANCED(Tab.SETTINGS),
@@ -150,6 +156,11 @@ fun WhiteAestherApp(
     onAddTile: () -> Unit = {},
     onAddWidget: () -> Unit = {},
     television: Boolean? = null,
+    aetherProfiles: AetherProfileLibrary = AetherProfileLibrary(),
+    onImportAetherProfiles: suspend (String?) -> AetherProfileImport = { AetherProfileImport(emptyList(), 0) },
+    onSelectAetherProfile: (AetherProfile?) -> Unit = {},
+    onChangeAetherProfile: suspend (AetherProfileChange) -> Unit = {},
+    onManualMethod: (AppSettings) -> Unit = onSettingsChange,
 ) {
     var navigation by rememberSaveable(
         stateSaver = listSaver<List<Destination>, String>(
@@ -230,6 +241,8 @@ fun WhiteAestherApp(
         detectedCountry = detectedCountry,
         onOpenNodes = { openDetail(Destination.CHAIN) },
         onOpenAether = { openDetail(Destination.PROTOCOL) },
+        onOpenAetherProfiles = { openDetail(Destination.AETHER_PROFILES) },
+        onManualMethod = onManualMethod,
     )
 
     CompositionLocalProvider(LocalTvMode provides isTelevision) {
@@ -319,6 +332,11 @@ fun WhiteAestherApp(
                         onGoToAdvanced = { openDetail(Destination.ADVANCED) },
                         onBack = { goBack() },
                         onOpenAdvancedGroup = { openDetail(it.destination) },
+                    )
+                    Destination.AETHER_PROFILES -> AetherProfilesScreen(
+                        settings, aetherProfiles, psiphonRegions, onImportAetherProfiles, onSelectAetherProfile,
+                        onChange = onChangeAetherProfile,
+                        onBack = { goBack() },
                     )
                     Destination.PROTOCOL -> ProtocolScreen(
                         settings = settings,

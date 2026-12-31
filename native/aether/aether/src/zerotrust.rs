@@ -385,19 +385,21 @@ async fn sign_in(settings: &TeamSettings) -> Result<String> {
 }
 
 fn access_client() -> Result<reqwest::Client> {
+    access_client_builder()?
+        .build()
+        .map_err(|e| AetherError::Api(format!("access client: {e}")))
+}
+
+fn access_client_builder() -> Result<reqwest::ClientBuilder> {
     through_upstream(
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
             .cookie_store(true)
             // Each request over a connection of its own, as the WARP API calls go: no connection
             // is kept for the next one, over HTTP/1.1 or HTTP/2. The cookies stay with the client.
             .pool_max_idle_per_host(0),
-    )?
-    .build()
-    .map_err(|e| AetherError::Api(format!("access client: {e}")))
+    )
 }
 
 fn through_upstream(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
@@ -677,8 +679,6 @@ async fn fetch_token_with_service_token(settings: &TeamSettings) -> Result<Strin
         reqwest::Client::builder()
             .user_agent(crate::consts::UA_REGISTER)
             .timeout(AUTH_TIMEOUT)
-            // TLS server-certificate verification disabled (unconditional).
-            .danger_accept_invalid_certs(true)
             .redirect(reqwest::redirect::Policy::none()),
     )?
     .build()
@@ -963,6 +963,7 @@ mod tests {
         // A server on this machine that speaks HTTP/2, which lets a client send many requests
         // over one connection, answers each and counts them, connection by connection.
         let (address, listener, acceptor) = crate::https::test_server(b"\x02h2").await;
+        let fixture_certificate = acceptor.context().certificate().unwrap().to_der().unwrap();
         let counts = std::sync::Arc::new(std::sync::Mutex::new(Vec::<usize>::new()));
         let kept = counts.clone();
         tokio::spawn(async move {
@@ -989,13 +990,22 @@ mod tests {
             }
         });
 
-        let client = access_client().expect("the sign-in client");
+        let url = format!("https://127.0.0.1:{}/", address.port());
+        assert!(access_client()
+            .unwrap()
+            .get(&url)
+            .send()
+            .await
+            .unwrap_err()
+            .is_connect());
+        let root = reqwest::Certificate::from_der(&fixture_certificate).unwrap();
+        let client = access_client_builder()
+            .unwrap()
+            .add_root_certificate(root)
+            .build()
+            .unwrap();
         for _ in 0..3 {
-            let answer = client
-                .get(format!("https://127.0.0.1:{}/", address.port()))
-                .send()
-                .await
-                .expect("an answer");
+            let answer = client.get(&url).send().await.expect("an answer");
             assert_eq!(answer.status(), reqwest::StatusCode::OK);
         }
         assert_eq!(*counts.lock().expect("the counts"), [1, 1, 1]);

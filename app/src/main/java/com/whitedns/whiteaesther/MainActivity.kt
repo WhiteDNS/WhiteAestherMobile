@@ -29,6 +29,8 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.lifecycleScope
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import com.whitedns.whiteaesther.core.AppLocale
 import com.whitedns.whiteaesther.data.AppSettings
 import com.whitedns.whiteaesther.data.EngineMode
@@ -326,6 +328,11 @@ class MainActivity : ComponentActivity() {
                     nativeVersion = com.whitedns.whiteaesther.core.NativeAetherBridge.versionOrNull(),
                     logEntries = EngineLog.entries.collectAsStateWithLifecycle().value,
                     onSettingsChange = viewModel::save,
+                    onManualMethod = viewModel::selectManualMethod,
+                    aetherProfiles = viewModel.aetherProfiles.collectAsStateWithLifecycle().value,
+                    onImportAetherProfiles = viewModel::importAetherProfiles,
+                    onSelectAetherProfile = viewModel::selectAetherProfile,
+                    onChangeAetherProfile = viewModel::changeAetherProfile,
                     onConnect = ::requestConnection,
                     onStop = { AetherVpnService.stop(this) },
                     onScanEndpoints = viewModel::scanEndpoints,
@@ -383,6 +390,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun requestConnection(settings: AppSettings) {
+        if (settings.aetherProfile != null) {
+            requestConfiguredConnection(settings.forConnection())
+            return
+        }
         if (!settings.automaticCarrier && settings.carrier == Carrier.WORKER) {
             val deployments = runCatching { WorkerDeployment.saved(this) }.getOrDefault(emptyList())
             val deployment = WorkerDeployment.pickReady(deployments, settings.worker?.key)
@@ -459,19 +470,33 @@ class MainActivity : ComponentActivity() {
 
     /** Hands the report to the system share sheet -- the user picks where it goes. */
     private fun shareReport(report: String) {
-        val intent = Intent(Intent.ACTION_SEND).apply {
-            type = "text/plain"
-            putExtra(Intent.EXTRA_SUBJECT, "WhiteAesther diagnostics")
-            putExtra(Intent.EXTRA_TEXT, report)
+        lifecycleScope.launch {
+            val file = withContext(Dispatchers.IO) {
+                runCatching {
+                    val folder = File(cacheDir, "diagnostics").apply { mkdirs() }
+                    val created = File.createTempFile("WhiteAesther-diagnostics-", ".txt", folder)
+                    created.writeText(report)
+                    folder.listFiles()?.filter { it != created }?.sortedByDescending { it.lastModified() }
+                        ?.drop(3)?.forEach { it.delete() }
+                    created
+                }.getOrNull()
+            }
+            if (file == null) {
+                explainUnavailable(getString(R.string.err_diagnostics_file))
+                return@launch
+            }
+            val uri = FileProvider.getUriForFile(this@MainActivity, "$packageName.updates", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = "text/plain"
+                putExtra(Intent.EXTRA_STREAM, uri)
+                clipData = ClipData.newRawUri("WhiteAesther diagnostics", uri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            openExternal(
+                Intent.createChooser(intent, getString(R.string.share_diagnostics)),
+                getString(R.string.err_no_share_target),
+            )
         }
-        if (intent.resolveActivity(packageManager) == null) {
-            explainUnavailable(getString(R.string.err_no_share_target))
-            return
-        }
-        openExternal(
-            Intent.createChooser(intent, getString(R.string.share_diagnostics)),
-            getString(R.string.err_no_share_target),
-        )
     }
 
     /**

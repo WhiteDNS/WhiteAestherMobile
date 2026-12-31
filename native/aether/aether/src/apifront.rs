@@ -42,6 +42,8 @@ pub(crate) struct Session {
 enum Method {
     RawDirect,
     RawEdge,
+    #[cfg(target_os = "android")]
+    Doh,
     Split,
     SplitLegacy,
     Ech,
@@ -53,6 +55,8 @@ impl Method {
         match self {
             Self::RawDirect => "raw-direct",
             Self::RawEdge => "raw-edge",
+            #[cfg(target_os = "android")]
+            Self::Doh => "authenticated-dns",
             Self::Split => "split-clienthello",
             Self::SplitLegacy => "split-tls12",
             Self::Ech => "ech",
@@ -87,7 +91,10 @@ async fn probe_edges(host: &str) -> Vec<SocketAddr> {
     let mut pool = edge_pool();
     // Names are resolved only on the unmarked direct path. With a proxy, its
     // resolver handles the raw lane; IP probes still go through that proxy.
-    if crate::egress::mark() == 0 && crate::upstream::configured().is_none() {
+    if !cfg!(target_os = "android")
+        && crate::egress::mark() == 0
+        && crate::upstream::configured().is_none()
+    {
         if let Ok(Ok(resolved)) =
             tokio::time::timeout(PROBE_TIMEOUT, tokio::net::lookup_host((host, 443))).await
         {
@@ -114,7 +121,15 @@ async fn probe_edges(host: &str) -> Vec<SocketAddr> {
                     drop(stream);
                     Some(address)
                 }
-                _ => None,
+                result => {
+                    let reason = match result {
+                        Ok(Err(error)) => error.to_string(),
+                        Err(_) => "timeout".into(),
+                        Ok(Ok(_)) => unreachable!(),
+                    };
+                    log::debug!("bootstrap stage=tcp edge={address} error={reason}");
+                    None
+                }
             }
         });
     }
@@ -285,11 +300,33 @@ pub(crate) async fn prepare(
     tokio::time::timeout(timeout, async {
         let edges = probe_edges(request.host).boxed().shared();
         let pending: FuturesUnordered<BoxFuture<'_, Result<Session>>> = FuturesUnordered::new();
+        #[cfg(target_os = "android")]
+        pending.push(
+            async {
+                let addresses = crate::dns::bootstrap_addresses(request.host)
+                    .await
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(ip, request.port))
+                    .collect();
+                open_edges(
+                    request,
+                    fingerprint,
+                    addresses,
+                    FragmentConfig::from_env(),
+                    None,
+                    Method::Doh,
+                )
+                .await
+            }
+            .boxed(),
+        );
         let raw_edges = edges.clone();
         pending.push(
             async {
                 let raw = FuturesUnordered::new();
-                if crate::egress::mark() == 0 || crate::upstream::configured().is_some() {
+                if (!cfg!(target_os = "android") && crate::egress::mark() == 0)
+                    || crate::upstream::configured().is_some()
+                {
                     raw.push(
                         open_route(
                             request,

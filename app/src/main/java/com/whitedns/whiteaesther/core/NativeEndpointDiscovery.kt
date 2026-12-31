@@ -60,9 +60,11 @@ class NativeEndpointDiscovery(
         try {
             val json = JSONObject(serialize(settings)).put("scanBudgetMillis", budgetMillis).toString()
             withContext(Dispatchers.IO) { NativeAetherBridge.testEndpoint(json) }.also { result ->
-                result.exceptionOrNull()?.let {
-                    EngineLog.record(LogLevel.WARN, "scanner", "${settings.transport.wireName} traffic confirmation: ${it.message ?: "failed"}")
-                }
+                val label = "${settings.transport.wireName} peer=${settings.customEndpoint}"
+                result.fold(
+                    onSuccess = { EngineLog.record(LogLevel.DEBUG, "scanner", "$label stage=payload confirmed elapsedMs=${it.rttMillis}") },
+                    onFailure = { EngineLog.record(LogLevel.WARN, "scanner", "$label confirmation: ${it.message ?: "failed"}") },
+                )
             }
         } finally {
             polling.cancel()

@@ -60,7 +60,7 @@ class WidgetActionActivity : Activity() {
         // Deliberately not tied to this activity -- it is finishing, and a
         // scope cancelled with it would cancel the settings read along with it.
         work.launch {
-            val settings = SettingsRepository(application).settings.first()
+            val settings = SettingsRepository(application).settings.first().forConnection()
             AetherVpnService.start(
                 application,
                 settings.toNativeJson(application),

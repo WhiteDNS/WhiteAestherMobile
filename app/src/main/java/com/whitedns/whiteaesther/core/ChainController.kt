@@ -117,18 +117,18 @@ class ChainController(private val context: Context) {
                 prepareHome(settings, socksPort, ChainConfig.CARRIER_PROXY, auth)
             } else {
                 home.mkdirs()
+                val probe = newProbe()
                 File(home, "config.yaml").writeText(
-                    ChainConfig.renderCarrier(RuleListStore.of(context).withImported(settings), socksPort, udp, auth),
+                    ChainConfig.renderCarrier(RuleListStore.of(context).withImported(settings), socksPort, udp, auth, probe),
                 )
+                probeListener = probe
             }
 
             initialise()?.let { return it }
             applyConfig()?.let { return it }
-            if (settings.enabled) {
-                awaitProviders()
-                NativeChainBridge.invoke("startListener")
-                selectNode(settings.node)
-            }
+            if (settings.enabled) awaitProviders()
+            NativeChainBridge.invoke("startListener")
+            if (settings.enabled) selectNode(settings.node)
             startLogging()
 
             val failure = NativeChainBridge.startTun(
@@ -286,24 +286,6 @@ class ChainController(private val context: Context) {
     }
 
     /**
-     * Whether one real request gets through the exit group's current node.
-     *
-     * Blocks for up to [timeoutMs]. mihomo starting proves only that the config
-     * parsed; a node it cannot reach still leaves the phone connected to nothing.
-     */
-    fun exitAnswers(timeoutMs: Long): Boolean {
-        if (!isAvailable) return false
-        val reply = NativeChainBridge.invoke(
-            "asyncTestDelay",
-            JSONObject()
-                .put("proxy-name", ChainConfig.EXIT_GROUP)
-                .put("test-url", "https://www.gstatic.com/generate_204")
-                .put("timeout", timeoutMs),
-        )
-        return ((reply.data as? JSONObject)?.optInt("value", -1) ?: -1) > 0
-    }
-
-    /**
      * Moves mihomo's log into the app's, where the diagnostics report can reach
      * it. Best effort: losing the log is not a reason to refuse to connect.
      */
@@ -329,6 +311,7 @@ class ChainController(private val context: Context) {
                     if (message.optString("type") != "log") continue
                     val data = message.optJSONObject("data") ?: continue
                     val payload = data.optString("payload").ifBlank { data.toString() }
+                    if (payload.trimStart().startsWith("[TCP]") || payload.trimStart().startsWith("[UDP]")) continue
                     EngineLog.record(levelOf(data.optString("logLevel")), "chain", payload)
                 }
             }
@@ -354,8 +337,7 @@ class ChainController(private val context: Context) {
         providers.mkdirs()
         // shortcut: the port is free when picked and could be taken before mihomo
         // binds it; then only the exit readout under the button stays empty.
-        val port = java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { it.localPort }
-        val probe = port to SocksAuth.random()
+        val probe = newProbe()
         File(home, "config.yaml").writeText(
             ChainConfig.render(RuleListStore.of(context).withImported(settings), socksPort, proxyName, auth, probe, inbound),
         )
@@ -384,6 +366,9 @@ class ChainController(private val context: Context) {
         if (settings.worker.isNotBlank()) workerFile.writeText(settings.worker.trim() + "\n")
         else if (workerFile.exists()) check(workerFile.delete()) { "Could not remove the previous Worker proxy" }
     }
+
+    private fun newProbe(): Pair<Int, SocksAuth> =
+        java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { it.localPort } to SocksAuth.random()
 
     private fun initialise(): String? {
         val reply = NativeChainBridge.invoke(

@@ -94,7 +94,10 @@ Obfuscation:
 MASQUE transport:
   --h2, --http2            use HTTP/2 (TCP) instead of HTTP/3 (QUIC)
   --h3, --quic             use HTTP/3 (QUIC), without asking
-  --no-quic-v2             do not send the QUIC v2 version-negotiation opener
+  --opener <mode>          HTTP/3 opener: auto, stun, quic-v2 or off
+  --handshake-via <helper> Start HTTP/3 through a proxy URL or Psiphon country and migrate afterward
+  --nat64 <spec>           WireGuard over MASQUE relay: off, auto, country or IPv6 /96 list
+  --no-quic-v2             leave the QUIC v2 packet out of the automatic opener
                            (it is on by default; it opens a path for HTTP/3 on
                            networks that block QUIC v1 but let QUIC v2 through)
   --h2-peer <ip:port>      override the peer used for the HTTP/2 transport
@@ -254,7 +257,10 @@ Environment variables:
   AETHER_SCAN                      --scan
   AETHER_NOIZE                     --noize
   AETHER_MASQUE_HTTP2              --h2 (1), or --h3 (0)
-  AETHER_QUIC_V2                   0 for --no-quic-v2 (the opener is on by default)
+  AETHER_OPENER                    --opener
+  AETHER_HANDSHAKE_VIA             --handshake-via
+  AETHER_NAT64                     --nat64
+  AETHER_QUIC_V2                   0 for --no-quic-v2
   AETHER_MASQUE_H2_PEER            --h2-peer
   AETHER_ECH                       --ech
   AETHER_MASQUE_NO_DATA_CHECK      --no-data-check, MASQUE side
@@ -364,6 +370,20 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
             "--bind" => set("AETHER_SOCKS", next_value!()),
             "--http-proxy" => set("AETHER_HTTP_PROXY", next_value!()),
             "--upstream" => set("AETHER_UPSTREAM", next_value!()),
+            "--psiphon" => set("AETHER_PSIPHON", "chain"),
+            "--psiphon-reverse" => set("AETHER_PSIPHON", "reverse"),
+            "--psiphon-only" => set("AETHER_PSIPHON", "only"),
+            "--psiphon-config" => set("AETHER_PSIPHON_CONFIG", next_value!()),
+            "--psiphon-bind" => set("AETHER_PSIPHON_BIND", next_value!()),
+            "--psiphon-http" => set("AETHER_PSIPHON_HTTP", next_value!()),
+            "--psiphon-region" => set("AETHER_PSIPHON_REGION", next_value!()),
+            "--psiphon-mode" => set("AETHER_PSIPHON_MODE", next_value!()),
+            "--psiphon-cdn-ips" => set("AETHER_PSIPHON_CDN_IPS", next_value!()),
+            "--psiphon-cdn-sni" => set("AETHER_PSIPHON_CDN_SNI", next_value!()),
+            "--psiphon-cdn-sets" => set("AETHER_PSIPHON_CDN_SETS", next_value!()),
+            "--psiphon-dir" => set("AETHER_PSIPHON_DIR", next_value!()),
+            "--psiphon-bin" => set("AETHER_PSIPHON_BIN", next_value!()),
+            "--psiphon-server-entries" => set("AETHER_PSIPHON_SERVER_ENTRIES", next_value!()),
             "--tor" => set("AETHER_TOR", "chain"),
             "--tor-reverse" => set("AETHER_TOR", "reverse"),
             "--tor-only" => set("AETHER_TOR", "only"),
@@ -417,6 +437,17 @@ pub fn parse_args(args: Vec<String>) -> crate::error::Result<Parsed> {
 
             "--h2" | "--http2" => set("AETHER_MASQUE_HTTP2", "1"),
             "--h3" | "--quic" => set("AETHER_MASQUE_HTTP2", "0"),
+            "--opener" => {
+                let value = next_value!();
+                crate::opener::validate(value)?;
+                set("AETHER_OPENER", value);
+            }
+            "--handshake-via" => set("AETHER_HANDSHAKE_VIA", next_value!()),
+            "--nat64" => {
+                let value = next_value!();
+                crate::nat64::parse(value)?;
+                set("AETHER_NAT64", value);
+            }
             "--no-quic-v2" => set("AETHER_QUIC_V2", "0"),
             "--h2-peer" => set("AETHER_MASQUE_H2_PEER", next_value!()),
             "--ech" => set("AETHER_ECH", next_value!()),

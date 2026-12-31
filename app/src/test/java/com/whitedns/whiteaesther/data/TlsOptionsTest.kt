@@ -7,6 +7,41 @@ import org.junit.Test
 import java.util.Base64
 
 class TlsOptionsTest {
+    @Test fun newMasqueSettingsSurviveStorageAndRouteSelection() {
+        val options = TlsOptions(
+            masqueOpener = MasqueOpener.STUN,
+            masqueNat64 = "GB",
+            masqueWomHttp3 = true,
+            masqueHandshakeVia = "socks5://127.0.0.1:1080",
+        )
+        assertEquals(options, TlsOptions.decode(options.encode()))
+        assertEquals(MasqueOpener.AUTOMATIC, TlsOptions.decode("{}").masqueOpener)
+        val config = JSONObject()
+        options.applyTo(config)
+        val recovered = JSONObject(AutoPlanner.engineConfig(config.toString(), AutoRoute.AETHER_H3_QUICK, false))
+        assertEquals("stun", recovered.getString("masqueOpener"))
+        assertEquals("GB", recovered.getString("masqueNat64"))
+        assertTrue(recovered.getBoolean("masqueWomHttp3"))
+        assertEquals("socks5://127.0.0.1:1080", recovered.getString("masqueHandshakeVia"))
+    }
+
+    @Test fun automaticSniListAcceptsManyDomainsAndRoundTripsSeparatelyFromTheOverride() {
+        val names = (1..64).map { "sni$it.example" }
+        val raw = names.joinToString("\n") + ", SNI1.example.، sni2.example"
+        val options = TlsOptions(masqueSni = "manual.example", masqueSniPool = raw)
+        assertEquals(names, options.masqueSniCandidates())
+        assertNull(options.validationError(false, false))
+        val json = JSONObject()
+        options.applyTo(json)
+        assertEquals("manual.example", json.getString("masqueSni"))
+        assertEquals(options, TlsOptions.decode(options.encode()))
+        assertEquals(R.string.masque_sni_pool_error,
+            options.copy(masqueSniPool = "$raw,extra.example").validationError(false, false))
+        for (invalid in listOf("https://example.org", "example.org:443", "192.0.2.1", "example.org..")) {
+            assertEquals(R.string.masque_sni_pool_error,
+                options.copy(masqueSniPool = invalid).validationError(false, false))
+        }
+    }
     @Test fun newApiAndTlsOptionsSurviveStorageAndAutomaticRecipeSelection() {
         val options = TlsOptions(
             enrollAddress = "192.0.2.10:8443", apiHost = "api.example.test",

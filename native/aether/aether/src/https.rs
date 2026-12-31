@@ -649,7 +649,33 @@ pub(crate) async fn test_server(
     std::sync::Arc<boring::ssl::SslAcceptor>,
 ) {
     let pair = crate::account::generate_masque_keypair().expect("a key and a certificate");
-    let cert = boring::x509::X509::from_pem(&pair.cert_pem).expect("a certificate");
+    let key = boring::pkey::PKey::private_key_from_pem(&pair.key_pem).expect("the key");
+    let mut name = boring::x509::X509NameBuilder::new().unwrap();
+    name.append_entry_by_text("CN", "Aether loopback test")
+        .unwrap();
+    let name = name.build();
+    let mut cert = boring::x509::X509::builder().unwrap();
+    cert.set_version(2).unwrap();
+    let serial = boring::bn::BigNum::from_u32(1)
+        .unwrap()
+        .to_asn1_integer()
+        .unwrap();
+    cert.set_serial_number(&serial).unwrap();
+    cert.set_subject_name(&name).unwrap();
+    cert.set_issuer_name(&name).unwrap();
+    let not_before = boring::asn1::Asn1Time::days_from_now(0).unwrap();
+    let not_after = boring::asn1::Asn1Time::days_from_now(1).unwrap();
+    cert.set_not_before(&not_before).unwrap();
+    cert.set_not_after(&not_after).unwrap();
+    cert.set_pubkey(&key).unwrap();
+    let san = boring::x509::extension::SubjectAlternativeName::new()
+        .ip("127.0.0.1")
+        .build(&cert.x509v3_context(None, None))
+        .unwrap();
+    cert.append_extension(&san).unwrap();
+    cert.sign(&key, boring::hash::MessageDigest::sha256())
+        .unwrap();
+    let cert = cert.build();
     let spki = cert.public_key().unwrap().public_key_to_der().unwrap();
     test_pins().lock().unwrap().push(
         ring::digest::digest(&ring::digest::SHA256, &spki)
@@ -659,12 +685,8 @@ pub(crate) async fn test_server(
     let mut builder =
         boring::ssl::SslAcceptor::mozilla_intermediate_v5(boring::ssl::SslMethod::tls())
             .expect("tls");
-    builder
-        .set_certificate(&boring::x509::X509::from_pem(&pair.cert_pem).expect("a certificate"))
-        .expect("the certificate");
-    builder
-        .set_private_key(&boring::pkey::PKey::private_key_from_pem(&pair.key_pem).expect("a key"))
-        .expect("the key");
+    builder.set_certificate(&cert).expect("the certificate");
+    builder.set_private_key(&key).expect("the key");
     builder.set_alpn_select_callback(move |_, offered| {
         boring::ssl::select_next_proto(alpn, offered).ok_or(boring::ssl::AlpnError::NOACK)
     });

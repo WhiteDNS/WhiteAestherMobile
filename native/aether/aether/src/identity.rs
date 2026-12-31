@@ -728,6 +728,45 @@ pub fn save(store_path: &str, store: &Store) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn baseline_250_keeps_the_existing_store_and_slots() {
+        let dir = std::env::temp_dir().join(format!("aether-baseline-250-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("aether-store.toml");
+        let mut old = String::from("version = 1\n[slots]\n");
+        for slot in Slot::ALL {
+            old.push_str(&format!("{0} = \"{0}-device\"\n", slot.key()));
+        }
+        for slot in Slot::ALL {
+            let id = slot.key();
+            let tunnel = if slot.family() == Family::Masque {
+                "masque"
+            } else {
+                "wireguard"
+            };
+            old.push_str(&format!(
+                "\n[devices.{id}-device]\naccess_token = \"{id}-test-token\"\n\
+                 ipv4 = \"172.16.0.2\"\nipv6 = \"2606:4700:110::1\"\n\
+                 wg_private_key = \"AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=\"\n\
+                 wg_peer_public_key = \"BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU=\"\n\
+                 client_id = \"CQgH\"\ntunnel_type = \"{tunnel}\"\n\
+                 activation_pending = true\nactivation_retry_at = 1900000000\n"
+            ));
+        }
+        std::fs::write(&path, &old).unwrap();
+        let loaded = load(path.to_str().unwrap(), &[]).unwrap();
+        assert!(!loaded.migrated);
+        for slot in Slot::ALL {
+            let id = format!("{}-device", slot.key());
+            assert_eq!(loaded.store.device_id(slot), Some(id.as_str()));
+            let device = loaded.store.device(&id).unwrap();
+            assert_eq!(device.access_token, format!("{}-test-token", slot.key()));
+            assert!(device.activation_pending);
+            assert_eq!(device.activation_retry_at, 1_900_000_000);
+        }
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    }
+
     fn wireguard_device(token: &str) -> Device {
         Device {
             access_token: token.to_string(),

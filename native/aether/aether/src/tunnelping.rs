@@ -162,12 +162,13 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
                 max_datagram: quic::MAX_DATAGRAM_SIZE,
                 version_bait: true,
             };
-            AbortGuard(tokio::spawn(quic::run(
+            let opener = crate::opener::Opener::current()?;
+            AbortGuard(tokio::spawn(opener.during(crate::handoff::run(
                 cfg,
                 internals,
                 None,
                 Some(ready_tx),
-            )))
+            ))))
         };
 
         if ready_rx.await.is_err() {
@@ -189,7 +190,7 @@ pub async fn masque_http_ping(p: &MasquePingParams, timeout: Duration) -> Result
         result
     };
 
-    match tokio::time::timeout(timeout, attempt).await {
+    match tokio::time::timeout(crate::handoff::startup_budget(timeout), attempt).await {
         Ok(Ok(rtt)) => Ok(rtt),
         Ok(Err(e)) => Err(e),
         Err(_) => Err(AetherError::Other("ironclad http probe timeout".into())),

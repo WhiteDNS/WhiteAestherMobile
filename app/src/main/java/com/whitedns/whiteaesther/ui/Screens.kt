@@ -89,12 +89,15 @@ import com.whitedns.whiteaesther.data.ScanStrategy
 import com.whitedns.whiteaesther.data.ThemeMode
 import com.whitedns.whiteaesther.data.TunnelProtocol
 import com.whitedns.whiteaesther.data.TlsFragmentMode
+import com.whitedns.whiteaesther.data.MasqueOpener
 import com.whitedns.whiteaesther.data.UpdateChecker
 import com.whitedns.whiteaesther.service.EngineStage
 import com.whitedns.whiteaesther.service.HopStatus
 import com.whitedns.whiteaesther.service.EngineStatus
 import com.whitedns.whiteaesther.service.LogEntry
 import com.whitedns.whiteaesther.service.LogLevel
+import com.whitedns.whiteaesther.service.DiagnosticAddressAliases
+import com.whitedns.whiteaesther.service.EngineLog
 import com.whitedns.whiteaesther.service.TrafficSample
 import com.whitedns.whiteaesther.data.UpdateDownload
 import com.whitedns.whiteaesther.service.formatBytes
@@ -103,6 +106,9 @@ import com.whitedns.whiteaesther.service.formatRate
 import com.whitedns.whiteaesther.ui.theme.AetherTheme
 import com.whitedns.whiteaesther.ui.theme.AetherType
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // -------------------------------------------------------------- profiles ----
 
@@ -389,6 +395,9 @@ fun HomeScreen(
                     modifier = Modifier.testTag("home-connected-for"),
                 )
             }
+            if (status.stage == EngineStage.CONNECTED && status.postQuantum != null) {
+                PostQuantumIndicator(status.postQuantum)
+            }
             if (status.path.size > 1) {
                 CarrierPathRow(status.path)
             } else if (status.attempts.isNotEmpty() && status.stage != EngineStage.CONNECTED) {
@@ -417,7 +426,7 @@ fun HomeScreen(
             onOpenAdvancedGroup = onOpenAdvancedGroup,
         )
 
-        val attention = homeAttention(settings, status)
+        val attention = homeAttention(settings.forConnection(), status)
         if (attention != null) {
             if (attention.proxyAddress != null) {
                 val context = androidx.compose.ui.platform.LocalContext.current
@@ -706,6 +715,29 @@ fun HomeScreen(
             Spacer(Modifier.height(12.dp))
         }
 
+    }
+}
+
+@Composable
+private fun PostQuantumIndicator(active: Boolean) {
+    val colors = AetherTheme.colors
+    val tone = if (!active) colors.text2 else if (colors.isDark) Color(0xFFF4CC7A) else Color(0xFF795000)
+    val shape = RoundedCornerShape(16.dp)
+    Row(
+        Modifier.padding(top = 4.dp).testTag("home-post-quantum")
+            .background(tone.copy(alpha = 0.08f), shape)
+            .border(1.dp, tone.copy(alpha = 0.24f), shape)
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.CenterHorizontally),
+    ) {
+        Icon(if (active) AetherIcons.ShieldCheck else AetherIcons.Shield, null, Modifier.size(15.dp), tint = tone)
+        Text(
+            stringResource(if (active) R.string.home_post_quantum else R.string.home_post_quantum_inactive),
+            style = AetherTheme.type.Small.copy(fontWeight = FontWeight.Medium),
+            color = tone,
+            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+        )
     }
 }
 
@@ -1835,6 +1867,30 @@ fun StealthScreen(
                     SettingsPlainField(settings.tlsOptions.masqueSni, "masque-sni-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSni = it)))
                     }
+                    Text(stringResource(R.string.masque_sni_pool), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueSniPool, "masque-sni-pool-field", singleLine = false) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueSniPool = it)))
+                    }
+                    Note(stringResource(R.string.masque_sni_pool_help))
+                    Text(stringResource(R.string.masque_opener), style = AetherTheme.type.Small, color = colors.text2)
+                    MasqueOpener.entries.forEach { opener ->
+                        CheckRow(stringResource(opener.label), "", settings.tlsOptions.masqueOpener == opener) {
+                            onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueOpener = opener)))
+                        }
+                    }
+                    Text(stringResource(R.string.masque_nat64), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueNat64, "masque-nat64-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueNat64 = it)))
+                    }
+                    Note(stringResource(R.string.masque_nat64_help))
+                    Text(stringResource(R.string.masque_handshake_via), style = AetherTheme.type.Small, color = colors.text2)
+                    SettingsPlainField(settings.tlsOptions.masqueHandshakeVia, "masque-handshake-via-field") {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueHandshakeVia = it)))
+                    }
+                    Note(stringResource(R.string.masque_handshake_via_help))
+                    CheckRow(stringResource(R.string.masque_wom_http3), "", settings.tlsOptions.masqueWomHttp3) {
+                        onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(masqueWomHttp3 = !settings.tlsOptions.masqueWomHttp3)))
+                    }
                     Text(stringResource(R.string.warp_api_host), style = AetherTheme.type.Small, color = colors.text2)
                     SettingsPlainField(settings.tlsOptions.apiHost, "warp-api-host-field") {
                         onSettingsChange(settings.copy(tlsOptions = settings.tlsOptions.copy(apiHost = it)))
@@ -1992,6 +2048,7 @@ private fun LanCredentialField(
 private fun SettingsPlainField(
     value: String,
     tag: String,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     var text by rememberSaveable(tag) { mutableStateOf(value) }
@@ -2001,7 +2058,7 @@ private fun SettingsPlainField(
     LaunchedEffect(value, editing) {
         if (!editing) text = value
     }
-    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }) { entered ->
+    PlainField(text, tag, Modifier.onFocusChanged { editing = it.isFocused }, singleLine = singleLine) { entered ->
         text = entered
         onValueChange(entered)
     }
@@ -2019,6 +2076,7 @@ internal fun PlainField(
     value: String,
     tag: String,
     modifier: Modifier = Modifier,
+    singleLine: Boolean = true,
     onValueChange: (String) -> Unit,
 ) {
     val colors = AetherTheme.colors
@@ -2032,7 +2090,9 @@ internal fun PlainField(
             .testTag(tag),
         interactionSource = interaction,
         textStyle = AetherTheme.type.Data.copy(color = colors.text),
-        singleLine = true,
+        singleLine = singleLine,
+        minLines = if (singleLine) 1 else 3,
+        maxLines = if (singleLine) 1 else 8,
         shape = RoundedCornerShape(14.dp),
         colors = TextFieldDefaults.colors(
             focusedContainerColor = colors.ink1,
@@ -2601,17 +2661,19 @@ fun DiagnosticsScreen(
     onClear: () -> Unit,
 ) {
     val colors = AetherTheme.colors
-    var detail by rememberSaveable { mutableStateOf(LogDetail.BASIC) }
+    val reportScope = androidx.compose.runtime.rememberCoroutineScope()
+    var detail by rememberSaveable { mutableStateOf(LogDetail.VERBOSE) }
     var includeDevice by rememberSaveable { mutableStateOf(true) }
     var includeEvents by rememberSaveable { mutableStateOf(true) }
-    var includeSettings by rememberSaveable { mutableStateOf(false) }
+    var includeSettings by rememberSaveable { mutableStateOf(true) }
     var redact by rememberSaveable { mutableStateOf(true) }
 
     val shown = remember(entries, detail) {
-        if (detail == LogDetail.VERBOSE) entries else entries.filter { it.level != LogLevel.DEBUG }
+        if (detail == LogDetail.VERBOSE) entries
+        else entries.filter { it.level != LogLevel.DEBUG && it.level != LogLevel.TRACE }
     }
-    val report = remember(shown, includeDevice, includeEvents, includeSettings, redact, nativeVersion) {
-        buildReport(settings, nativeVersion, shown, includeDevice, includeEvents, includeSettings, redact)
+    val report = remember(shown, includeDevice, includeEvents, includeSettings, redact, nativeVersion, settings) {
+        buildReport(settings, nativeVersion, shown.takeLast(60), includeDevice, includeEvents, includeSettings, redact)
     }
 
     ScreenColumn {
@@ -2663,7 +2725,7 @@ fun DiagnosticsScreen(
                                     LogLevel.ERROR -> colors.signalFailed
                                     LogLevel.WARN -> colors.signalWorking
                                     LogLevel.INFO -> colors.brand
-                                    LogLevel.DEBUG -> colors.text3
+                                    LogLevel.DEBUG, LogLevel.TRACE -> colors.text3
                                 },
                             )
                             Text(entry.tag, style = AetherTheme.type.LogLine, color = colors.cyan)
@@ -2715,7 +2777,7 @@ fun DiagnosticsScreen(
         Spacer(Modifier.height(12.dp))
         Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(9.dp)) {
             OutlineButton(
-                text = stringResource(R.string.copy),
+                text = stringResource(R.string.copy_recent_log),
                 icon = AetherIcons.Copy,
                 modifier = Modifier.weight(1f),
                 onClick = { onCopy(report) },
@@ -2726,7 +2788,14 @@ fun DiagnosticsScreen(
                 modifier = Modifier
                     .weight(1f)
                     .testTag("send-report-button"),
-                onClick = { onShare(report) },
+                onClick = {
+                    reportScope.launch {
+                        val fullReport = withContext(Dispatchers.Default) {
+                            buildReport(settings, nativeVersion, shown, includeDevice, includeEvents, includeSettings, redact)
+                        }
+                        onShare(fullReport)
+                    }
+                },
             )
         }
 
@@ -2795,12 +2864,6 @@ private fun CheckRow(
 
 private fun deviceLine(): String = "${android.os.Build.MODEL}, Android ${android.os.Build.VERSION.RELEASE}"
 
-private val IPV4 = Regex("""\b\d{1,3}(\.\d{1,3}){3}\b(:\d+)?""")
-private val IPV6 = Regex("""\[[0-9a-fA-F:]+](:\d+)?""")
-
-private fun redactAddresses(line: String): String =
-    IPV6.replace(IPV4.replace(line, "0.0.0.0:port"), "[ipv6]:port")
-
 private fun buildReport(
     settings: AppSettings,
     nativeVersion: String?,
@@ -2810,26 +2873,30 @@ private fun buildReport(
     includeSettings: Boolean,
     redact: Boolean,
 ): String = buildString {
+    val addresses = DiagnosticAddressAliases()
+    fun addressLine(line: String) = if (redact) addresses.redact(line) else line
+    appendLine("WhiteAesther diagnostics v2")
     appendLine("app ${com.whitedns.whiteaesther.BuildConfig.VERSION_NAME} (${com.whitedns.whiteaesther.BuildConfig.VERSION_CODE})")
     appendLine("engine ${nativeVersion ?: "unavailable"}")
     if (includeDevice) appendLine("device ${deviceLine()}")
     if (includeSettings) {
         appendLine(
-            "settings profile=${settings.activeProfile().name.lowercase()} transport=${settings.transport.wireName} " +
+            addressLine("settings profile=${settings.activeProfile().name.lowercase()} transport=${settings.transport.wireName} " +
                 "scan=${settings.scanStrategy.wireName} coverage=${settings.mode.wireName} " +
-                "noize=${settings.noizeProfile} bind=${settings.proxyBindLabel()} lanAuth=${settings.lanCredentialsUsable()} addresses=${settings.addresses.wireName}",
+                "noize=${settings.noizeProfile} bind=${settings.proxyBindLabel()} lanAuth=${settings.lanCredentialsUsable()} " +
+                "addresses=${settings.addresses.wireName} engineLogLevel=${settings.effectiveEngineLogLevel()}"),
         )
     }
     if (includeEvents) {
         appendLine()
-        entries.takeLast(120).forEach { entry ->
-            val line = "${entry.formattedTime()} ${entry.level} ${entry.tag} ${entry.message}"
-            appendLine(if (redact) redactAddresses(line) else line)
+        appendLine("events=${entries.size} discarded=${EngineLog.discardedCount()} timeZone=${java.util.TimeZone.getDefault().id}")
+        entries.sortedBy { it.timeMillis }.forEach { entry ->
+            appendLine("${entry.formattedTime()} ${entry.level} ${entry.tag} ${addressLine(entry.message)}")
         }
     }
     if (redact) {
         appendLine()
-        append("# IP addresses replaced")
+        append("# IP addresses replaced by report-local aliases. Ports are preserved.")
     }
 }
 

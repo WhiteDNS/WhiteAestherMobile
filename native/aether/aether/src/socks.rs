@@ -384,7 +384,7 @@ async fn serve_with_access<L: Borrow<TcpListener>>(
                 Ok(Ok(1)) => {}
                 _ => return,
             }
-            if let Err(e) = handle_client(sock, stack, bind_ip, &access).await {
+            if let Err(e) = handle_client(sock, stack, &access).await {
                 log::debug!("socks client {peer} ended: {e}");
             }
         }
@@ -640,12 +640,7 @@ fn failed_while_queued(code: i32) -> bool {
     }
 }
 
-async fn handle_client(
-    mut sock: TcpStream,
-    stack: StackHandle,
-    bind_ip: IpAddr,
-    access: &Access,
-) -> Result<()> {
+async fn handle_client(mut sock: TcpStream, stack: StackHandle, access: &Access) -> Result<()> {
     // Bounded, because everything before this point costs a client slot and a
     // peer that opens connections and never finishes a handshake would hold
     // them all.
@@ -658,7 +653,7 @@ async fn handle_client(
 
     match cmd {
         CMD_CONNECT => handle_connect(sock, stack, target, port).await,
-        CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, bind_ip, target, port).await,
+        CMD_UDP_ASSOCIATE => handle_udp_associate(sock, stack, target).await,
         _ => {
             reply(&mut sock, REP_NOT_SUPPORTED).await?;
             Err(AetherError::Other("unsupported socks command".into()))
@@ -1279,9 +1274,7 @@ where
 {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
-    let bind_ip = sock.local_addr()?.ip();
-
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay = UdpSocket::bind(udp_relay_address(sock.local_addr()?)).await?;
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
@@ -1586,6 +1579,14 @@ fn expected_udp_source(control_peer: SocketAddr, requested: &Target) -> IpAddr {
     }
 }
 
+fn udp_relay_address(mut reached: SocketAddr) -> SocketAddr {
+    if let IpAddr::V4(v4) = normalize_ip(reached.ip()) {
+        return SocketAddr::new(v4.into(), 0);
+    }
+    reached.set_port(0);
+    reached
+}
+
 fn udp_source_allowed(expected_ip: IpAddr, latched: Option<SocketAddr>, from: SocketAddr) -> bool {
     match latched {
         Some(known) => known == from,
@@ -1752,14 +1753,12 @@ async fn open_through_gateway(
 async fn handle_udp_associate(
     mut sock: TcpStream,
     stack: StackHandle,
-    bind_ip: IpAddr,
     requested: Target,
-    _requested_port: u16,
 ) -> Result<()> {
     let control_peer = sock.peer_addr()?;
     let expected_ip = expected_udp_source(control_peer, &requested);
 
-    let relay = UdpSocket::bind(SocketAddr::new(bind_ip, 0)).await?;
+    let relay = UdpSocket::bind(udp_relay_address(sock.local_addr()?)).await?;
     let relay_addr = relay.local_addr()?;
     reply_bound(&mut sock, relay_addr).await?;
 
@@ -1974,6 +1973,20 @@ mod dialable_tests {
 #[cfg(test)]
 mod relay_tests {
     use super::*;
+
+    #[test]
+    fn udp_relay_advertises_the_reached_interface() {
+        for (tcp, udp) in [
+            ("192.168.0.1:1819", "192.168.0.1:0"),
+            ("[::ffff:192.168.0.1]:1819", "192.168.0.1:0"),
+            ("[fe80::1%4]:1819", "[fe80::1%4]:0"),
+        ] {
+            assert_eq!(
+                udp_relay_address(tcp.parse().unwrap()),
+                udp.parse().unwrap()
+            );
+        }
+    }
 
     async fn pair() -> (TcpStream, TcpStream) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

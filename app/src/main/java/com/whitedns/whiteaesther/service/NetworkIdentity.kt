@@ -23,18 +23,26 @@ object NetworkIdentity {
         /** See [NetworkKey]; null when the network could not be named. */
         val key: String?,
         val handle: Long? = null,
+        val dataSubscription: Int? = null,
     )
 
-    fun current(context: Context): Snapshot {
+    fun current(context: Context, preferred: Network? = null): Snapshot {
         // Unknown is not offline. A phone that will not say is given the
         // benefit of the doubt, because the alternative is refusing to connect.
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
             ?: return Snapshot(online = true, key = null)
-        val network = underlying(connectivity) ?: return Snapshot(online = false, key = null)
+        val network = underlying(connectivity, preferred) ?: return Snapshot(online = false, key = null)
         val capabilities = connectivity.getNetworkCapabilities(network)
             ?: return Snapshot(online = true, key = null, handle = network.networkHandle)
         val key = runCatching { keyFor(context, connectivity, network, capabilities) }.getOrNull()
-        return Snapshot(online = true, key = key, handle = network.networkHandle)
+        return Snapshot(
+            online = true,
+            key = key,
+            handle = network.networkHandle,
+            dataSubscription = if (capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) {
+                SubscriptionManager.getDefaultDataSubscriptionId()
+            } else null,
+        )
     }
 
     /**
@@ -42,13 +50,14 @@ object NetworkIdentity {
      * the international link is filtered that check fails while the network is
      * exactly the one the user needs a route out of.
      */
-    private fun underlying(connectivity: ConnectivityManager): Network? {
+    private fun underlying(connectivity: ConnectivityManager, preferred: Network?): Network? {
         fun usable(network: Network): Boolean =
             connectivity.getNetworkCapabilities(network)?.let {
                 it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
                     !it.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
             } == true
         connectivity.activeNetwork?.takeIf(::usable)?.let { return it }
+        preferred?.takeIf(::usable)?.let { return it }
         @Suppress("DEPRECATION")
         return connectivity.allNetworks.firstOrNull(::usable)
     }

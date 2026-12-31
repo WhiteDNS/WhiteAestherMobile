@@ -72,7 +72,7 @@ class AetherTileService : TileService() {
         }
         val scope = scope ?: return
         scope.launch {
-            val settings = SettingsRepository(applicationContext).settings.first()
+            val settings = SettingsRepository(applicationContext).settings.first().forConnection()
             AetherVpnService.start(
                 applicationContext,
                 settings.toNativeJson(applicationContext),

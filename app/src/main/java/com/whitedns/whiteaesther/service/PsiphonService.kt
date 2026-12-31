@@ -42,6 +42,7 @@ import java.util.concurrent.atomic.AtomicInteger
 class PsiphonService : Service() {
     private var tunnel: PsiphonTunnel? = null
     private var socksProxy: PsiphonSocksProxy? = null
+    private var request: String? = null
     private var generation = 0L
     private val clients = mutableListOf<Messenger>()
     private val socksPort = AtomicInteger(0)
@@ -50,6 +51,7 @@ class PsiphonService : Service() {
 
     /** Notices forwarded to the report this session, so tunnel-core cannot flood it. */
     private var forwarded = 0
+    private var detailedAttempts = 0
 
     /** Servers dialled per protocol since the last summary. */
     private val attempts = linkedMapOf<String, Int>()
@@ -78,14 +80,22 @@ class PsiphonService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
-            ACTION_START -> start(
-                intent.getStringExtra(EXTRA_REGION).orEmpty(),
-                intent.getIntExtra(EXTRA_UPSTREAM, 0),
-                intent.getIntExtra(EXTRA_ESTABLISH_SECONDS, PsiphonConfig.ESTABLISH_TIMEOUT_SECONDS),
-            )
+            ACTION_START -> {
+                val next = intent.getStringExtra(EXTRA_REQUEST) ?: return START_NOT_STICKY
+                if (request != next && tunnel != null) stopTunnel()
+                request = next
+                start(
+                    intent.getStringExtra(EXTRA_REGION).orEmpty(),
+                    intent.getIntExtra(EXTRA_UPSTREAM, 0),
+                    intent.getIntExtra(EXTRA_ESTABLISH_SECONDS, PsiphonConfig.ESTABLISH_TIMEOUT_SECONDS),
+                    intent.getBooleanExtra(EXTRA_RAW_SOCKS, false),
+                )
+            }
             ACTION_STOP -> {
-                stopTunnel()
-                stopSelf()
+                if (intent.getStringExtra(EXTRA_REQUEST) == request) {
+                    stopTunnel()
+                    stopSelf()
+                }
                 return START_NOT_STICKY
             }
         }
@@ -100,13 +110,14 @@ class PsiphonService : Service() {
         super.onDestroy()
     }
 
-    private fun start(egressRegion: String, upstreamPort: Int, establishSeconds: Int) {
+    private fun start(egressRegion: String, upstreamPort: Int, establishSeconds: Int, rawSocks: Boolean) {
         if (tunnel != null) return
         val session = ++generation
         state = State.CONNECTING
         failure = null
         socksPort.set(0)
         forwarded = 0
+        detailedAttempts = 0
         attempts.clear()
         broadcast()
 
@@ -136,10 +147,14 @@ class PsiphonService : Service() {
                 handler.post {
                     if (session != generation || tunnel == null) return@post
                     runCatching {
-                        socksProxy?.close()
-                        PsiphonSocksProxy(port).also {
-                            socksProxy = it
-                            socksPort.set(it.port)
+                        if (rawSocks) {
+                            socksPort.set(port)
+                        } else {
+                            socksProxy?.close()
+                            PsiphonSocksProxy(port).also {
+                                socksProxy = it
+                                socksPort.set(it.port)
+                            }
                         }
                     }.onFailure { error ->
                         fail("The Psiphon SOCKS bridge did not start (${error.message})")
@@ -184,18 +199,6 @@ class PsiphonService : Service() {
             }
 
             override fun onDiagnosticMessage(message: String) {
-                // All of it to logcat, and a few kinds of it to the report.
-                //
-                // Only the state changes used to cross, on the reasoning that
-                // tunnel-core emits hundreds of notices while establishing and
-                // would evict the engine's own lines from a 400-line buffer. The
-                // reasoning holds; the conclusion left every report about a
-                // Psiphon that would not connect saying only that it did not,
-                // with nothing about how many servers it had, which protocols it
-                // tried, or whether it ever got tactics. So a short list of
-                // notice types crosses, capped per session, and the hundreds of
-                // per-server attempts are folded into one line of counts.
-                Log.d("psiphon", message)
                 handler.post { if (session == generation) consider(message) }
             }
         }
@@ -246,6 +249,12 @@ class PsiphonService : Service() {
             "ConnectingServer" -> {
                 val protocol = payload?.optString("protocol").orEmpty().ifBlank { "unknown" }
                 attempts[protocol] = (attempts[protocol] ?: 0) + 1
+                if (com.whitedns.whiteaesther.BuildConfig.FLAVOR == "preview" && detailedAttempts < 60) {
+                    detailedAttempts += 1
+                    val details = listOf("protocol", "region", "ipAddress", "dialPortNumber", "isReplay")
+                        .mapNotNull { key -> payload?.optString(key)?.takeIf { it.isNotBlank() }?.let { "$key=$it" } }
+                    forwardText("ConnectingServer attempt=$detailedAttempts ${details.joinToString(" ")}", warn = false, detailed = true)
+                }
             }
             "ConnectedServer" -> {
                 summariseAttempts()
@@ -288,14 +297,16 @@ class PsiphonService : Service() {
         )
     }
 
-    private fun forwardText(text: String, warn: Boolean) {
-        if (forwarded >= MAX_FORWARDED) return
-        forwarded += 1
+    private fun forwardText(text: String, warn: Boolean, detailed: Boolean = false) {
+        if (!detailed) {
+            if (forwarded >= MAX_FORWARDED) return
+            forwarded += 1
+        }
         clients.toList().forEach { client ->
             send(
                 client,
                 Message.obtain(null, MSG_NOTICE).apply {
-                    arg1 = if (warn) 1 else 0
+                    arg1 = if (warn) 1 else if (detailed) 2 else 0
                     data = Bundle().apply { putString(EXTRA_NOTICE, text) }
                 },
             )
@@ -312,7 +323,10 @@ class PsiphonService : Service() {
     private fun stateMessage(): Message = Message.obtain(null, MSG_STATE).apply {
         arg1 = state.ordinal
         arg2 = socksPort.get()
-        failure?.let { data = Bundle().apply { putString(EXTRA_FAILURE, it) } }
+        data = Bundle().apply {
+            putString(EXTRA_REQUEST, request)
+            putString(EXTRA_FAILURE, failure)
+        }
     }
 
     private fun broadcast() {
@@ -336,6 +350,8 @@ class PsiphonService : Service() {
         const val ACTION_STOP = "com.whitedns.whiteaesther.PSIPHON_STOP"
         const val EXTRA_REGION = "region"
         const val EXTRA_UPSTREAM = "upstream"
+        const val EXTRA_REQUEST = "request"
+        const val EXTRA_RAW_SOCKS = "rawSocks"
 
         /** tunnel-core's own establish window, from how long the caller will wait. */
         const val EXTRA_ESTABLISH_SECONDS = "establishSeconds"

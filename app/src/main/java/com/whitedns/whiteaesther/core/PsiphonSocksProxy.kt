@@ -24,11 +24,17 @@ import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 
 /** Adds UDP ASSOCIATE to the stock Psiphon SOCKS listener without another native runtime. */
-class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
+class PsiphonSocksProxy private constructor(
+    private val upstreamPort: Int,
+    private val listener: ServerSocket?,
+    private val auth: SocksAuth?,
+) : Closeable {
+    constructor(upstreamPort: Int) : this(upstreamPort.also { require(it in 1..65535) }, newListener(), null)
+    internal constructor(upstreamPort: Int, auth: SocksAuth) : this(upstreamPort, null, auth)
+
     init { require(upstreamPort in 1..65535) }
 
     private val loopback = InetAddress.getByName("127.0.0.1")
-    private val listener = ServerSocket(0, 32, loopback)
     private val resources = ConcurrentHashMap.newKeySet<Closeable>()
     private val associations = ConcurrentHashMap.newKeySet<Association>()
     private val sessions = Semaphore(128)
@@ -42,36 +48,14 @@ class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
     @Volatile private var gateway: Gateway? = null
     @Volatile private var closed = false
 
-    val port: Int get() = listener.localPort
+    val port: Int get() = checkNotNull(listener).localPort
     internal val associationCount: Int get() = associations.size
 
     init {
-        workers.execute {
+        if (listener != null) workers.execute {
             while (!closed) {
                 val client = try { listener.accept() } catch (_: IOException) { break }
-                if (closed || !sessions.tryAcquire()) {
-                    client.close()
-                    continue
-                }
-                resources += client
-                try {
-                    workers.execute {
-                        try {
-                            client.use { if (!closed) handle(it) }
-                        } catch (_: IOException) {
-                            // Closing a tunnel interrupts its outstanding socket reads.
-                        } catch (_: RejectedExecutionException) {
-                            // Shutdown may race with starting the other half of a relay.
-                        } finally {
-                            resources -= client
-                            sessions.release()
-                        }
-                    }
-                } catch (_: RejectedExecutionException) {
-                    resources -= client
-                    sessions.release()
-                    client.close()
-                }
+                accept(client)
             }
         }
         keepalive.scheduleWithFixedDelay({
@@ -81,16 +65,44 @@ class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
         }, 20, 20, TimeUnit.SECONDS)
     }
 
+    internal fun accept(client: Socket) {
+        if (closed || !sessions.tryAcquire()) {
+            runCatching { client.close() }
+            return
+        }
+        resources += client
+        try {
+            workers.execute {
+                try {
+                    client.use { if (!closed) handle(it) }
+                } catch (_: IOException) {
+                    // Closing an exit interrupts its outstanding socket reads.
+                } catch (_: RejectedExecutionException) {
+                    // Shutdown may race with starting the other half of a relay.
+                } finally {
+                    resources -= client
+                    sessions.release()
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            resources -= client
+            sessions.release()
+            runCatching { client.close() }
+        }
+    }
+
     private fun handle(client: Socket) {
         client.soTimeout = 10_000
         val input = DataInputStream(client.inputStream)
         if (input.readUnsignedByte() != 5) return
         val methods = ByteArray(input.readUnsignedByte()).also(input::readFully)
-        if (0.toByte() !in methods) {
+        val method: Byte = if (auth == null) 0 else 2
+        if (method !in methods) {
             client.outputStream.write(byteArrayOf(5, -1))
             return
         }
-        client.outputStream.write(byteArrayOf(5, 0))
+        client.outputStream.write(byteArrayOf(5, method))
+        if (auth != null && !authenticate(input, client, auth)) return
         if (input.readUnsignedByte() != 5) return
         val command = input.readUnsignedByte()
         if (input.readUnsignedByte() != 0) return
@@ -147,6 +159,16 @@ class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
             }
             else -> reply(client, 7)
         }
+    }
+
+    private fun authenticate(input: DataInputStream, client: Socket, auth: SocksAuth): Boolean {
+        if (input.readUnsignedByte() != 1) return false
+        val user = ByteArray(input.readUnsignedByte()).also(input::readFully)
+        val password = ByteArray(input.readUnsignedByte()).also(input::readFully)
+        val accepted = java.security.MessageDigest.isEqual(user, auth.user.toByteArray()) and
+            java.security.MessageDigest.isEqual(password, auth.password.toByteArray())
+        client.outputStream.write(byteArrayOf(1, if (accepted) 0 else 1))
+        return accepted
     }
 
     private fun reply(client: Socket, code: Int, port: Int = 0) {
@@ -326,7 +348,7 @@ class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
 
     override fun close() {
         closed = true
-        listener.close()
+        listener?.close()
         gateway?.close()
         resources.forEach { runCatching { it.close() } }
         resources.clear()
@@ -339,6 +361,8 @@ class PsiphonSocksProxy(private val upstreamPort: Int) : Closeable {
     private data class Address(val host: String, val address: ByteArray?, val port: Int)
 
     companion object {
+        internal fun newListener(): ServerSocket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
+
         internal fun decodeDatagram(bytes: ByteArray): Datagram? = runCatching {
             val input = DataInputStream(ByteArrayInputStream(bytes))
             if (input.readUnsignedShort() != 0 || input.readUnsignedByte() != 0) return null

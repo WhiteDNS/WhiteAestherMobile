@@ -127,18 +127,13 @@ object ChainConfig {
         append("  - name: $EXIT_GROUP\n    type: select\n    use: [${names.joinToString(", ")}]\n")
         append("    proxies: [$AUTOMATIC_GROUP]\n    empty-fallback: REJECT\n")
 
-        appendRules(settings)
+        appendRules(settings, probe != null)
 
         // This process is excluded from the tun, so the app can only see the
         // exit the way websites do by asking through mihomo. Its own users
         // list means the loopback skip-auth default never applies to it.
         if (probe != null || inbound != null) append("listeners:\n")
-        probe?.let { (port, credentials) ->
-            append(
-                "  - {name: $PROBE_LISTENER, type: socks, listen: 127.0.0.1, port: $port, udp: false, " +
-                    "users: [{username: ${credentials.user}, password: ${credentials.password}}]}\n",
-            )
-        }
+        probe?.let { appendProbeListener(it) }
         // Proxy coverage: the port the user points apps at, now in front of the
         // chain, with the same reach and credentials the engine would have had.
         inbound?.let {
@@ -156,6 +151,14 @@ object ChainConfig {
 
     const val PROBE_LISTENER = "whiteaesther-probe"
     const val PROXY_LISTENER = "whiteaesther-proxy"
+
+    private fun StringBuilder.appendProbeListener(probe: Pair<Int, SocksAuth>) {
+        val (port, credentials) = probe
+        append(
+            "  - {name: $PROBE_LISTENER, type: socks, listen: 127.0.0.1, port: $port, udp: false, " +
+                "users: [{username: ${credentials.user}, password: ${credentials.password}}]}\n",
+        )
+    }
 
     /** The user-facing proxy port, when the chain runs without the interface. */
     data class ProxyInbound(val port: Int, val lan: Boolean, val user: String, val password: String) {
@@ -192,6 +195,7 @@ object ChainConfig {
         socksPort: Int,
         udp: Boolean = true,
         auth: SocksAuth? = null,
+        probe: Pair<Int, SocksAuth>? = null,
     ): String =
         buildString {
             append("mode: rule\n")
@@ -215,7 +219,11 @@ object ChainConfig {
             append("proxy-groups:\n")
             append("  - name: $EXIT_GROUP\n    type: select\n    proxies: [$CARRIER_PROXY]\n")
 
-            appendCarrierRules(settings, udp)
+            appendCarrierRules(settings, udp, probe != null)
+            probe?.let {
+                append("listeners:\n")
+                appendProbeListener(it)
+            }
         }
 
     /**
@@ -227,8 +235,9 @@ object ChainConfig {
      * back to TCP and a browser fall back off QUIC, while a dropped one makes
      * both wait out a timeout on every request.
      */
-    private fun StringBuilder.appendCarrierRules(settings: ChainSettings, udp: Boolean) {
+    private fun StringBuilder.appendCarrierRules(settings: ChainSettings, udp: Boolean, probe: Boolean) {
         append("rules:\n")
+        if (probe) append("  - IN-NAME,$PROBE_LISTENER,$EXIT_GROUP\n")
         settings.blockRules().forEach { pattern ->
             mihomoRules(pattern, "REJECT").forEach { append("  - $it\n") }
         }
@@ -255,8 +264,9 @@ object ChainConfig {
      * domain is invisible to it, which is why the rules added for the plain
      * tunnel do nothing at all once a chain is switched on.
      */
-    private fun StringBuilder.appendRules(settings: ChainSettings) {
+    private fun StringBuilder.appendRules(settings: ChainSettings, probe: Boolean) {
         append("rules:\n")
+        if (probe) append("  - IN-NAME,$PROBE_LISTENER,$EXIT_GROUP\n")
         // Refusals first, so a blocked destination cannot also match a direct
         // rule further down and get dialled anyway.
         settings.blockRules().forEach { pattern ->

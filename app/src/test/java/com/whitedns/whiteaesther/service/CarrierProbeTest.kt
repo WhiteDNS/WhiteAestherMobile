@@ -22,6 +22,17 @@ import kotlin.concurrent.thread
  * probe has to use it.
  */
 class CarrierProbeTest {
+    @Test
+    fun phaseAndCauseRemainDistinctInDiagnostics() {
+        val timeout = java.net.SocketTimeoutException("deadline")
+        val certificate = javax.net.ssl.SSLHandshakeException("peer rejected").apply {
+            initCause(java.security.cert.CertificateException("name mismatch"))
+        }
+        val tcpFailure = com.whitedns.whiteaesther.core.CarriedSocket.ProbeFailure("tcp", timeout)
+        val tlsFailure = com.whitedns.whiteaesther.core.CarriedSocket.ProbeFailure("tls", certificate)
+        assertEquals("tcp" to "timeout", tcpFailure.stage to tcpFailure.kind)
+        assertEquals("tls" to "certificate", tlsFailure.stage to tlsFailure.kind)
+    }
     /** What a SOCKS5 client asked for: the address type byte and the address. */
     private class Asked(val atyp: Int, val address: String)
 

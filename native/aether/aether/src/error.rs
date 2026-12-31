@@ -19,6 +19,8 @@ pub enum AetherError {
 
     #[error("masque: {0}")]
     Masque(String),
+    #[error("nat64: {0}")]
+    Nat64(#[from] crate::nat64::Nat64Error),
 
     #[error("prober: no clean endpoint found")]
     NoCleanEndpoint,
@@ -54,6 +56,27 @@ pub enum AetherError {
 
     #[error("cancelled")]
     Cancelled,
+
+    #[error(transparent)]
+    Netstack(#[from] crate::netstack::NetstackError),
+
+    #[error(transparent)]
+    WireGuard(#[from] crate::wireguard::WireGuardError),
+
+    #[error(transparent)]
+    ExitLocation(#[from] crate::exitloc::ExitLocationError),
+
+    #[error(transparent)]
+    Egress(#[from] crate::egress::EgressError),
+
+    #[error(transparent)]
+    Task(#[from] crate::relay::TaskError),
+
+    #[error(transparent)]
+    Carrier(#[from] crate::carrier::CarrierError),
+
+    #[error(transparent)]
+    Endpoint(#[from] crate::endpoints::EndpointError),
 
     #[error("other: {0}")]
     Other(String),

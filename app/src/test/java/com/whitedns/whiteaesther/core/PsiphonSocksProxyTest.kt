@@ -1,8 +1,12 @@
 package com.whitedns.whiteaesther.core
 
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeoutOrNull
 import org.junit.Assert.*
 import org.junit.Test
 import java.io.DataInputStream
+import java.io.IOException
 import java.net.DatagramPacket
 import java.net.DatagramSocket
 import java.net.InetAddress
@@ -15,6 +19,109 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.concurrent.thread
 
 class PsiphonSocksProxyTest {
+    @Test
+    fun repairingTheExitRetainsItsPortAndAuthenticationForTcpAndUdp() = runBlocking {
+        FakePsiphon().use { first ->
+            FakePsiphon().use { replacement ->
+                RecoverablePsiphonExit().use { exit ->
+                    val stablePort = exit.port
+                    assertTrue(exit.attach(first.port))
+                    assertTrue(exchangeTcp(exit, "before.invalid"))
+                    Socket("127.0.0.1", stablePort).use { unauthenticated ->
+                        unauthenticated.soTimeout = 3000
+                        unauthenticated.outputStream.write(byteArrayOf(5, 1, 0))
+                        assertEquals(5, unauthenticated.inputStream.read())
+                        assertEquals(255, unauthenticated.inputStream.read())
+                    }
+                    val oldAssociation = association(stablePort, exit.auth)
+                    oldAssociation.first.use { control ->
+                        assertTrue(exit.repair(
+                            outerHealthy = { true },
+                            restartExit = {
+                                assertFalse(exchangeTcp(exit, "while-repairing.invalid"))
+                                assertEquals(-1, control.inputStream.read())
+                                replacement.port
+                            },
+                            exitHealthy = { exchangeTcp(exit, "after.invalid") },
+                        ))
+                    }
+                    assertEquals(stablePort, exit.port)
+                    assertTrue(first.targets.contains("before.invalid:443"))
+                    assertFalse(first.targets.contains("after.invalid:443"))
+                    assertTrue(replacement.targets.contains("after.invalid:443"))
+                    val repaired = association(stablePort, exit.auth)
+                    repaired.first.use {
+                        DatagramSocket(0, InetAddress.getByName("127.0.0.1")).use { udp ->
+                            udp.soTimeout = 3000
+                            val packet = byteArrayOf(0, 0, 0, 1, 1, 1, 1, 1, 0, 53, 11)
+                            udp.send(DatagramPacket(packet, packet.size, repaired.second))
+                            assertArrayEquals(packet, receive(udp))
+                        }
+                    }
+                    assertEquals(1, replacement.gatewayCount.get())
+                }
+            }
+        }
+    }
+
+    @Test
+    fun dnsRefusalWrongDestinationAndInterruptedTlsDoNotTriggerExitOnlyRepair() = runBlocking {
+        FakePsiphon(
+            dnsFailureHost = "dns.invalid",
+            interruptedTlsHost = "tls.invalid",
+            wrongDestinationHost = "wrong-address.invalid",
+        ).use { outer ->
+            FakePsiphon().use { stock ->
+                RecoverablePsiphonExit().use { exit ->
+                    assertTrue(exit.attach(stock.port))
+                    for (host in listOf("dns.invalid", "wrong-address.invalid", "tls.invalid")) {
+                        assertFalse(exit.repair(
+                            outerHealthy = { tlsAnswers(host, outer.port) },
+                            restartExit = { error("An unverified outer path must not restart Psiphon") },
+                            exitHealthy = { error("There is no replacement to verify") },
+                        ))
+                        assertTrue(exchangeTcp(exit, "existing.invalid"))
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun exitTimeoutOrFailedTlsLeavesNoReplacementRoute() = runBlocking {
+        FakePsiphon(interruptedTlsHost = "tls.invalid").use { stock ->
+            RecoverablePsiphonExit().use { exit ->
+                assertTrue(exit.attach(stock.port))
+                assertFalse(exit.repair(
+                    outerHealthy = { true },
+                    restartExit = { withTimeoutOrNull(50) { awaitCancellation() } },
+                    exitHealthy = { error("Timed-out replacement must not be checked") },
+                ))
+                assertFalse(exchangeTcp(exit, "after-timeout.invalid"))
+                assertFalse(exit.repair(
+                    outerHealthy = { true },
+                    restartExit = { stock.port },
+                    exitHealthy = { tlsAnswers("tls.invalid", exit.port, exit.auth) },
+                ))
+                assertFalse(exchangeTcp(exit, "after-failed-tls.invalid"))
+            }
+        }
+    }
+
+    @Test
+    fun lateExitCannotReattachAfterTheSessionCloses() = runBlocking {
+        FakePsiphon().use { stock ->
+            RecoverablePsiphonExit().use { exit ->
+                assertFalse(exit.repair(
+                    outerHealthy = { true },
+                    restartExit = { exit.close(); stock.port },
+                    exitHealthy = { error("A closed exit cannot be checked") },
+                ))
+                assertFalse(exit.attach(stock.port))
+            }
+        }
+    }
+
     @Test
     fun udpCodecRejectsFragmentsReservedBytesAndTruncation() {
         val packet = byteArrayOf(0, 0, 0, 1, 1, 2, 3, 4, 0, 53, 9)
@@ -128,10 +235,10 @@ class PsiphonSocksProxyTest {
         return reply.data.copyOf(reply.length)
     }
 
-    private fun association(port: Int): Pair<Socket, InetSocketAddress> {
+    private fun association(port: Int, auth: SocksAuth? = null): Pair<Socket, InetSocketAddress> {
         val client = Socket("127.0.0.1", port)
         client.soTimeout = 3000
-        greet(client)
+        greet(client, auth)
         client.outputStream.write(byteArrayOf(5, 3, 0, 1, 0, 0, 0, 0, 0, 0))
         val input = DataInputStream(client.inputStream)
         assertEquals(5, input.readUnsignedByte())
@@ -142,11 +249,32 @@ class PsiphonSocksProxyTest {
         return client to InetSocketAddress(InetAddress.getByAddress(address), input.readUnsignedShort())
     }
 
-    private fun greet(client: Socket) {
-        client.outputStream.write(byteArrayOf(5, 1, 0))
+    private fun greet(client: Socket, auth: SocksAuth? = null) {
+        val method: Byte = if (auth == null) 0 else 2
+        client.outputStream.write(byteArrayOf(5, 1, method))
         assertEquals(5, client.inputStream.read())
-        assertEquals(0, client.inputStream.read())
+        assertEquals(method.toInt(), client.inputStream.read())
+        if (auth != null) {
+            val user = auth.user.toByteArray()
+            val password = auth.password.toByteArray()
+            client.outputStream.write(byteArrayOf(1, user.size.toByte()) + user + byteArrayOf(password.size.toByte()) + password)
+            assertEquals(1, client.inputStream.read())
+            assertEquals(0, client.inputStream.read())
+        }
     }
+
+    private fun exchangeTcp(exit: RecoverablePsiphonExit, host: String): Boolean = try {
+        Socket("127.0.0.1", exit.port).use { socket ->
+            socket.soTimeout = 3000
+            CarriedSocket.connect(socket, host, 443, exit.auth)
+            socket.outputStream.write(42)
+            socket.inputStream.read() == 42
+        }
+    } catch (_: IOException) { false }
+
+    private fun tlsAnswers(host: String, port: Int, auth: SocksAuth? = null): Boolean = try {
+        CarriedSocket.openTls(host, 443, port, 1000, auth).use { true }
+    } catch (_: IOException) { false }
 
     private fun PsiphonSocksProxy.awaitAssociations(count: Int): Boolean {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
@@ -157,7 +285,12 @@ class PsiphonSocksProxyTest {
         return false
     }
 
-    private class FakePsiphon(private val allowGateway: Boolean = true) : AutoCloseable {
+    private class FakePsiphon(
+        private val allowGateway: Boolean = true,
+        private val dnsFailureHost: String? = null,
+        private val interruptedTlsHost: String? = null,
+        private val wrongDestinationHost: String? = null,
+    ) : AutoCloseable {
         private val listener = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
         private val clients = CopyOnWriteArrayList<Socket>()
         val port get() = listener.localPort
@@ -189,8 +322,13 @@ class PsiphonSocksProxyTest {
                                 val port = input.readUnsignedShort()
                                 targets += "$host:$port"
                                 val gateway = host == "127.0.0.1" && port == 7300
-                                client.outputStream.write(byteArrayOf(5, if (gateway && !allowGateway) 1 else 0, 0, 1, 0, 0, 0, 0, 0, 0))
-                                if (gateway && !allowGateway) return@use
+                                val status: Byte = if (host == dnsFailureHost) 4 else if (gateway && !allowGateway) 1 else 0
+                                client.outputStream.write(byteArrayOf(5, status, 0, 1, 0, 0, 0, 0, 0, 0))
+                                if (status != 0.toByte() || host == interruptedTlsHost) return@use
+                                if (host == wrongDestinationHost) {
+                                    client.outputStream.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n".toByteArray())
+                                    return@use
+                                }
                                 if (gateway) {
                                     gatewayCount.incrementAndGet()
                                     while (true) {

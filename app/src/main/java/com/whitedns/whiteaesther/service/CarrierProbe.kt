@@ -10,28 +10,7 @@ import kotlinx.coroutines.selects.select
 import com.whitedns.whiteaesther.core.CarriedSocket
 import com.whitedns.whiteaesther.core.SocksAuth
 
-/**
- * Whether anything actually reaches the internet through a carrier.
- *
- * A carrier that says it is connected believes it has a tunnel, which is not the
- * same thing. Automatic is choosing between routes, and the worst one to settle
- * on is a route that finished its handshake and carries nothing: the screen says
- * connected and no page loads. So a route counts only once something has made
- * the round trip through it.
- *
- * The verdict is a verified TLS handshake through the carrier, not an HTTP
- * status. This used to be an `HttpURLConnection` through a `Proxy` asking for a
- * 200-to-399, which was wrong twice over on the networks this app is for: it
- * resolved the host on the phone before dialling -- see [CarriedSocket] -- and
- * then accepted whatever answered. A status line proves nothing once the far end
- * is doing the lookup, because an interception answers too, while a certificate
- * matching the name asked for is something only the real host can present. It is
- * also cheaper: the handshake is the whole test, and no body ever has to arrive.
- *
- * What this does not measure is UDP. A carrier whose listener refuses datagrams
- * passes here, which is correct -- that is declared rather than discovered, in
- * Carrier.carriesUdp -- but a pass is not a statement about it.
- */
+/** Verifies an HTTPS payload through the carrier with DNS delegated to SOCKS. */
 object CarrierProbe {
     /**
      * Hosts to try, by name.
@@ -41,8 +20,6 @@ object CarrierProbe {
      * what a carrier has to carry before anything else matters.
      */
     private val TARGETS = listOf("www.cloudflare.com", "www.google.com")
-
-    private const val PORT = 443
 
     /** Tor's round trips are three relays long; this is a check, not a benchmark. */
     private const val TIMEOUT_MS = 20_000
@@ -72,25 +49,13 @@ object CarrierProbe {
         }
     }
 
-    /**
-     * Opens a verified TLS session to [host] through the carrier, and says
-     * whether it got one.
-     */
     private fun answers(host: String, socksPort: Int, auth: SocksAuth?): Boolean = runCatching {
-        CarriedSocket.openTls(host, PORT, socksPort, TIMEOUT_MS, auth).use { tls ->
-            EngineLog.record(
-                LogLevel.INFO,
-                "auto",
-                "probe reached $host through 127.0.0.1:$socksPort (${tls.session.protocol})",
-            )
-            true
-        }
+        val path = if (host == "www.cloudflare.com") "/cdn-cgi/trace" else "/robots.txt"
+        val answer = CarriedSocket.request(host, path, socksPort, TIMEOUT_MS, auth = auth, responseLimit = 16_384)
+        EngineLog.record(LogLevel.DEBUG, "auto", "carrier :$socksPort target=$host stage=payload status=${answer.status} bodyChars=${answer.body.length}")
+        answer.status in 200..299 && answer.body.isNotEmpty()
     }.getOrElse { error ->
-        EngineLog.record(
-            LogLevel.DEBUG,
-            "auto",
-            "probe of $host through 127.0.0.1:$socksPort did not answer: ${error.message}",
-        )
+        logProbeFailure("auto", "carrier :$socksPort", host, error)
         false
     }
 }

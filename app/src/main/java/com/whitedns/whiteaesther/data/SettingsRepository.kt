@@ -11,6 +11,7 @@ import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
 import com.whitedns.whiteaesther.core.AppLocale
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import org.json.JSONObject
 
@@ -47,6 +48,43 @@ internal object AutomaticCarrierMigration : DataMigration<Preferences> {
 }
 
 class SettingsRepository(private val context: Context) {
+    val aetherProfiles: Flow<AetherProfileLibrary> = context.settingsDataStore.data.map { preferences ->
+        preferences.aetherProfileLibrary()
+    }
+
+    suspend fun aetherSubscriptionUrl(): String? = context.settingsDataStore.data.first()[subscriptionUrl]
+
+    suspend fun importAetherProfiles(profiles: List<AetherProfile>, source: String?) {
+        require(profiles.isNotEmpty())
+        context.settingsDataStore.edit { preferences ->
+            if (source == null) {
+                val links = (preferences[profileLinks].orEmpty().lineSequence().filter(String::isNotBlank) +
+                    profiles.asSequence().map(AetherProfile::toLink)).distinct().toList()
+                require(links.size <= AetherProfile.MAX_PROFILES)
+                preferences[profileLinks] = links.joinToString("\n")
+            } else {
+                if (preferences[subscriptionUrl] != source) preferences.remove(hiddenProfileLinks)
+                preferences[subscriptionLinks] = profiles.joinToString("\n", transform = AetherProfile::toLink)
+                preferences[subscriptionUrl] = source
+            }
+        }
+    }
+
+    suspend fun changeAetherProfile(change: AetherProfileChange): Boolean {
+        var selectionChanged = false
+        context.settingsDataStore.edit { preferences ->
+            selectionChanged = preferences.changeAetherProfile(change)
+        }
+        return selectionChanged
+    }
+
+    suspend fun selectAetherProfile(profile: AetherProfile?) {
+        context.settingsDataStore.edit { preferences ->
+            if (profile == null) preferences.remove(selectedProfile)
+            else preferences[selectedProfile] = profile.toLink()
+        }
+    }
+
     val settings: Flow<AppSettings> = context.settingsDataStore.data.map { preferences ->
         val carrier = enumValueOrDefault(preferences[CARRIER], Carrier.AETHER)
         val secondCarrier = preferences[SECOND_CARRIER]
@@ -55,6 +93,7 @@ class SettingsRepository(private val context: Context) {
         val endpointMode = enumValueOrDefault(preferences[ENDPOINT_MODE], EndpointMode.AUTOMATIC)
         AppSettings(
             mode = enumValueOrDefault(preferences[MODE], EngineMode.TUN),
+            aetherProfile = preferences[selectedProfile]?.let(AetherProfile::parse),
             proxyPort = preferences[PROXY_PORT]?.coerceIn(1_024, 65_535) ?: 1819,
             transport = transport,
             carrier = carrier,
@@ -116,11 +155,12 @@ class SettingsRepository(private val context: Context) {
         )
     }
 
-    suspend fun save(settings: AppSettings) {
+    suspend fun save(settings: AppSettings, clearAetherProfile: Boolean = false) {
         // Mirrored out to SharedPreferences because the language has to be
         // readable before the activity exists, where nothing can suspend.
         AppLocale.remember(context, settings.language)
         context.settingsDataStore.edit { preferences ->
+            if (clearAetherProfile) preferences.remove(selectedProfile)
             preferences[MODE] = settings.mode.name
             preferences[PROXY_PORT] = settings.proxyPort
             preferences[TRANSPORT] = settings.transport.name

@@ -30,6 +30,7 @@ data class CarrierSnapshot(
     val stage: CarrierStage = CarrierStage.STOPPED,
     val port: Int = 0,
     val failure: String? = null,
+    val postQuantum: Boolean? = null,
 )
 
 /**

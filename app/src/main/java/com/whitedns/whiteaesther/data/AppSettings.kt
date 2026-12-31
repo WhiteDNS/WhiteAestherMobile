@@ -301,6 +301,7 @@ object EndpointAddress {
 
 data class AppSettings(
     val mode: EngineMode = EngineMode.TUN,
+    val aetherProfile: AetherProfile? = null,
     val proxyPort: Int = 1819,
     /**
      * Which engine carries the tunnel.
@@ -719,6 +720,12 @@ data class AppSettings(
             RouteRule.normalize(effectiveRouteDirect()) != RouteRule.normalize(previous.effectiveRouteDirect()) ||
             routeSniff != previous.routeSniff
 
+    fun forConnection(): AppSettings = aetherProfile?.applyTo(this) ?: this
+
+    fun effectiveEngineLogLevel(): String = engineLogLevel.ifBlank {
+        if (com.whitedns.whiteaesther.BuildConfig.FLAVOR == "preview") "trace" else "info"
+    }
+
     fun toNativeJson(context: Context): String {
         val json = JSONObject()
             .put("mode", mode.wireName)
@@ -735,7 +742,7 @@ data class AppSettings(
             .put("routeBlock", RouteRule.normalize(effectiveRouteBlock()))
             .put("routeDirect", RouteRule.normalize(effectiveRouteDirect()))
             .put("autoReprovision", autoReprovision)
-            .put("logLevel", engineLogLevel)
+            .put("logLevel", effectiveEngineLogLevel())
             .put("tlsGroups", tlsGroups.trim())
             .put("scanMode", scanStrategy.wireName)
             .put("ipScan", addresses.wireName)

@@ -61,6 +61,7 @@ import com.whitedns.whiteaesther.ui.theme.AetherTheme
 
 @Composable
 internal fun AppSettings.methodSummary(): String = when {
+    aetherProfile != null -> aetherProfile.name
     automaticCarrier -> stringResource(R.string.carrier_automatic)
     carrier == Carrier.WORKER -> "${stringResource(carrier.label)} · VLESS"
     secondCarrier != null -> stringResource(
@@ -190,7 +191,12 @@ internal fun HomeConnectionControls(
             ) {
                 Text(stringResource(R.string.method_sheet_title), style = AetherTheme.type.PageTitle, color = colors.text)
                 Spacer(Modifier.height(12.dp))
-                SimpleMethodChoices(settings, support, onChange = onSettingsChange, onDone = { onChooseMethod(false) })
+                AetherProfilesRow(settings) {
+                    onChooseMethod(false)
+                    support.onOpenAetherProfiles()
+                }
+                SimpleMethodChoices(settings, support, onChange = support.onManualMethod ?: onSettingsChange,
+                    onDone = { onChooseMethod(false) })
                 MoreConnectionSettings(
                     settings,
                     onOpen = { group -> onChooseMethod(false); onOpenAdvancedGroup(group) },
@@ -266,6 +272,8 @@ class MethodSheetSupport(
     val detectedCountry: String = "",
     val onOpenNodes: () -> Unit = {},
     val onOpenAether: () -> Unit = {},
+    val onOpenAetherProfiles: () -> Unit = {},
+    val onManualMethod: ((AppSettings) -> Unit)? = null,
 )
 
 /**
@@ -290,7 +298,8 @@ internal fun SimpleMethodChoices(
         automaticCarrier = false, carrier = carrier, secondCarrier = null,
         mode = if (carrier.usesEngine) settings.mode else EngineMode.TUN,
     )
-    val single = !settings.automaticCarrier && settings.secondCarrier == null
+    val manual = settings.aetherProfile == null
+    val single = manual && !settings.automaticCarrier && settings.secondCarrier == null
     fun chosen(carrier: Carrier) = single && settings.carrier == carrier
 
     MethodOption(
@@ -298,7 +307,7 @@ internal fun SimpleMethodChoices(
         title = stringResource(R.string.carrier_automatic),
         badge = stringResource(R.string.profile_recommended),
         subtitle = stringResource(R.string.method_auto_simple),
-        selected = settings.automaticCarrier,
+        selected = manual && settings.automaticCarrier,
         tag = "option-automatic",
         onClick = { onChange(settings.copy(automaticCarrier = true)); onDone() },
     )
@@ -392,7 +401,7 @@ internal fun SimpleMethodChoices(
             }
         } else null,
     )
-    if (!settings.automaticCarrier && settings.secondCarrier != null) {
+    if (manual && !settings.automaticCarrier && settings.secondCarrier != null) {
         MethodOption(
             icon = AetherIcons.Routes, title = stringResource(R.string.home_multi_hop),
             subtitle = settings.methodSummary(), selected = true, tag = "option-multi-hop",
@@ -597,8 +606,22 @@ internal fun MethodScreen(
     ScreenColumn {
         CrumbBar(stringResource(R.string.home_tab_connect), onBack = onBack)
         PageTitle(stringResource(R.string.method_sheet_title))
-        SimpleMethodChoices(settings, support, onChange = onSettingsChange, onDone = onBack)
+        AetherProfilesRow(settings, support.onOpenAetherProfiles)
+        SimpleMethodChoices(settings, support, onChange = support.onManualMethod ?: onSettingsChange, onDone = onBack)
         MoreConnectionSettings(settings, onOpen = onOpenAdvancedGroup, onAll = onGoToAdvanced)
+    }
+}
+
+@Composable
+private fun AetherProfilesRow(settings: AppSettings, onOpen: () -> Unit) {
+    AetherCard {
+        RowCard(
+            AetherIcons.Sliders,
+            stringResource(R.string.aether_profiles),
+            settings.aetherProfile?.name ?: stringResource(R.string.aether_profiles_detail),
+            Modifier.testTag("open-aether-profiles"),
+            onClick = onOpen,
+        )
     }
 }
 

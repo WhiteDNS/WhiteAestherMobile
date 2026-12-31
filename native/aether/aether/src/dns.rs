@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -7,7 +8,10 @@ use tokio::time::timeout_at;
 use crate::error::{AetherError, Result};
 
 /// The resolver the ECHConfigList is asked for unless --ech-dns names another.
+#[cfg(not(target_os = "android"))]
 pub const DEFAULT_ECH_DNS: &str = "udp://1.1.1.1";
+#[cfg(target_os = "android")]
+pub const DEFAULT_ECH_DNS: &str = "https://cloudflare-dns.com/dns-query@address=1.1.1.1";
 
 /// The domain whose ECHConfigList the handshakes offer unless --ech-domain names another.
 pub const DEFAULT_ECH_DOMAIN: &str = "cloudflare-ech.com";
@@ -230,7 +234,7 @@ pub const SESSION_ECH: EchLookup = EchLookup {
 
 /// The resolver `lookup` names, or the default one.
 fn configured_dns(lookup: &EchLookup) -> std::result::Result<EchDns, String> {
-    let value = std::env::var(lookup.dns_variable).unwrap_or_default();
+    let value = crate::settings::var(lookup.dns_variable).unwrap_or_default();
     let value = value.trim();
     EchDns::parse(if value.is_empty() {
         DEFAULT_ECH_DNS
@@ -241,7 +245,7 @@ fn configured_dns(lookup: &EchLookup) -> std::result::Result<EchDns, String> {
 
 /// The domain `lookup` names, or the default one.
 fn configured_domain(lookup: &EchLookup) -> std::result::Result<String, String> {
-    let value = std::env::var(lookup.domain_variable).unwrap_or_default();
+    let value = crate::settings::var(lookup.domain_variable).unwrap_or_default();
     let value = value.trim();
     let name = if value.is_empty() {
         DEFAULT_ECH_DOMAIN
@@ -315,6 +319,10 @@ async fn query_udp(server: SocketAddr, domain: &str) -> Result<Vec<u8>> {
         while let Ok(received) = timeout_at(resend_at, sock.recv(&mut buf)).await {
             let n = received?;
             if response_matches(&buf[..n], id, domain, RR_HTTPS) {
+                if buf[2] & 0x02 != 0 {
+                    log::debug!("the ech dns reply over udp was truncated; asking again over tcp");
+                    return query_tcp(server, domain).await;
+                }
                 return answer_ech(&buf[..n], domain);
             }
             log::debug!("discarding an ech dns reply that does not match the query");
@@ -352,6 +360,18 @@ async fn query_https(
     domain: &str,
     fingerprint: &crate::tls::Fingerprint,
 ) -> Result<Vec<u8>> {
+    answer_ech(
+        &query_https_record(endpoint, domain, RR_HTTPS, fingerprint).await?,
+        domain,
+    )
+}
+
+async fn query_https_record(
+    endpoint: &DohEndpoint,
+    domain: &str,
+    qtype: u16,
+    fingerprint: &crate::tls::Fingerprint,
+) -> Result<Vec<u8>> {
     let url = &endpoint.url;
     let parsed = reqwest::Url::parse(url).map_err(|e| AetherError::Ech(format!("{url}: {e}")))?;
     let host = parsed
@@ -365,7 +385,7 @@ async fn query_https(
     };
 
     // RFC 8484 asks for the ID 0, which keeps the answers cacheable.
-    let (mut query, _) = build_query(domain, RR_HTTPS);
+    let (mut query, _) = build_query(domain, qtype);
     query[0] = 0;
     query[1] = 0;
     let headers = [
@@ -394,12 +414,100 @@ async fn query_https(
     }
     let msg = response.body;
 
-    if !response_matches(&msg, 0, domain, RR_HTTPS) {
+    if !response_matches(&msg, 0, domain, qtype) {
         return Err(AetherError::Ech(
             "the reply does not match the query".into(),
         ));
     }
-    answer_ech(&msg, domain)
+    Ok(msg)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) async fn bootstrap_addresses(domain: &str) -> Vec<IpAddr> {
+    use futures::StreamExt;
+    let fingerprint = crate::tls::Fingerprint::default();
+    let pending = futures::stream::FuturesUnordered::new();
+    for (qtype, bytes) in [(1, 4), (28, 16)] {
+        for (url, address) in [
+            ("https://cloudflare-dns.com/dns-query", "1.1.1.1"),
+            ("https://dns.google/dns-query", "8.8.8.8"),
+            (
+                "https://cloudflare-dns.com/dns-query",
+                "2606:4700:4700::1111",
+            ),
+        ] {
+            let fingerprint = &fingerprint;
+            pending.push(async move {
+                let endpoint = DohEndpoint {
+                    url: url.into(), address: Some(address.into()), sni: None,
+                };
+                match tokio::time::timeout(Duration::from_secs(3),
+                    query_https_record(&endpoint, domain, qtype, fingerprint)).await
+                {
+                    Ok(Ok(wire)) => {
+                        let answers = address_answers(&wire, bytes).unwrap_or_default();
+                        log::debug!("bootstrap stage=dns host={domain} resolver={address} qtype={qtype} answers={}", answers.len());
+                        answers
+                    }
+                    Ok(Err(error)) => {
+                        log::debug!("bootstrap stage=dns host={domain} resolver={address} qtype={qtype} error={error}");
+                        Vec::new()
+                    }
+                    Err(_) => {
+                        log::debug!("bootstrap stage=dns host={domain} resolver={address} qtype={qtype} error=timeout");
+                        Vec::new()
+                    }
+                }
+            });
+        }
+    }
+    let mut pending = pending;
+    let mut answers = Vec::new();
+    while let Some(group) = pending.next().await {
+        let Some(first) = group.first() else { continue };
+        if !answers
+            .iter()
+            .any(|ip: &IpAddr| ip.is_ipv4() == first.is_ipv4())
+        {
+            answers.extend(group.into_iter().take(2));
+        }
+        if answers.iter().any(IpAddr::is_ipv4) && answers.iter().any(IpAddr::is_ipv6) {
+            break;
+        }
+    }
+    answers
+}
+
+#[cfg(any(target_os = "android", test))]
+fn address_answers(msg: &[u8], bytes: usize) -> Option<Vec<IpAddr>> {
+    // The authenticated resolver can include a CNAME chain in the answer section.
+    // The API handshake still verifies the original hostname for every address.
+    if msg.len() < 12 || msg[2] & 0x7a != 0 || msg[3] & 0x0f != 0 {
+        return None;
+    }
+    let mut pos = skip_name(msg, 12)? + 4;
+    let mut answers = Vec::new();
+    for _ in 0..u16::from_be_bytes([msg[6], msg[7]]) {
+        pos = skip_name(msg, pos)?;
+        let head = msg.get(pos..pos + 10)?;
+        let record = u16::from_be_bytes([head[0], head[1]]);
+        let len = u16::from_be_bytes([head[8], head[9]]) as usize;
+        pos += 10;
+        let data = msg.get(pos..pos + len)?;
+        if head[2..4] == [0, 1] && len == bytes {
+            match (record, data) {
+                (1, [a, b, c, d]) => answers.push(Ipv4Addr::new(*a, *b, *c, *d).into()),
+                (28, data) => {
+                    if let Ok(octets) = <[u8; 16]>::try_from(data) {
+                        answers.push(Ipv6Addr::from(octets).into());
+                    }
+                }
+                _ => {}
+            }
+        }
+        pos += len;
+    }
+    Some(answers)
 }
 
 /// `msg` as it goes over TCP: behind its length, in two bytes in network order (RFC
@@ -475,7 +583,30 @@ pub fn response_matches(
     u16::from_be_bytes([msg[pos], msg[pos + 1]]) == expected_qtype
 }
 
-fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
+const PROBE_QUERY: [u8; 32] = [
+    0x00, 0x00, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 10, b'c', b'l', b'o',
+    b'u', b'd', b'f', b'l', b'a', b'r', b'e', 3, b'c', b'o', b'm', 0x00, 0x00, 0x01, 0x00, 0x01,
+];
+
+const PROBE_RESOLVERS: [Ipv4Addr; 4] = [
+    Ipv4Addr::new(9, 9, 9, 9),
+    Ipv4Addr::new(208, 67, 222, 222),
+    Ipv4Addr::new(94, 140, 14, 14),
+    Ipv4Addr::new(8, 8, 8, 8),
+];
+
+pub(crate) fn probe_resolver() -> Ipv4Addr {
+    static TURN: AtomicUsize = AtomicUsize::new(0);
+    PROBE_RESOLVERS[TURN.fetch_add(1, Ordering::Relaxed) % PROBE_RESOLVERS.len()]
+}
+
+pub(crate) fn probe_query() -> Vec<u8> {
+    let mut query = PROBE_QUERY.to_vec();
+    query[..2].copy_from_slice(&rand::random::<u16>().to_be_bytes());
+    query
+}
+
+pub(crate) fn build_query(name: &str, qtype: u16) -> (Vec<u8>, u16) {
     let mut q = Vec::with_capacity(32 + name.len());
     let id: u16 = rand::random();
     q.extend_from_slice(&id.to_be_bytes());
@@ -566,6 +697,21 @@ fn skip_name(buf: &[u8], mut pos: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bootstrap_records_reject_truncated_dns_and_ignore_wrong_class() {
+        let (mut message, _) = super::build_query("api.example", 1);
+        message[2] = 0x81;
+        message[7] = 2;
+        message.extend_from_slice(&[0xc0, 12, 0, 1, 0, 3, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4]);
+        message.extend_from_slice(&[0xc0, 12, 0, 1, 0, 1, 0, 0, 0, 1, 0, 4, 1, 1, 1, 1]);
+        assert_eq!(
+            super::address_answers(&message, 4).unwrap(),
+            vec!["1.1.1.1".parse::<std::net::IpAddr>().unwrap()]
+        );
+        assert!(super::address_answers(&message[..message.len() - 1], 4).is_none());
+        message[2] |= 2;
+        assert!(super::address_answers(&message, 4).is_none());
+    }
     use super::*;
 
     #[test]
@@ -792,6 +938,14 @@ mod tests {
     }
 
     #[test]
+    fn the_probe_asks_for_the_a_record_of_cloudflare_com_under_a_fresh_id() {
+        let (built, _) = build_query("cloudflare.com", 1);
+        let probes: Vec<Vec<u8>> = (0..8).map(|_| probe_query()).collect();
+        assert!(probes.iter().all(|probe| probe[2..] == built[2..]));
+        assert!(probes.iter().any(|probe| probe[..2] != probes[0][..2]));
+    }
+
+    #[test]
     fn build_query_reports_the_id_it_wrote() {
         let (query, id) = build_query("cloudflare-ech.com", RR_HTTPS);
         assert_eq!(u16::from_be_bytes([query[0], query[1]]), id);
@@ -891,9 +1045,9 @@ mod tests {
     /// hangs up.
     async fn doh_hello(lookup: &EchLookup) -> crate::tls::client_hello::ClientHello {
         let (server, hello) = crate::tls::client_hello::catch().await;
-        std::env::set_var(lookup.dns_variable, format!("https://{server}/dns-query"));
+        crate::settings::set(lookup.dns_variable, format!("https://{server}/dns-query"));
         assert!(fetch_ech_config(lookup).await.is_err());
-        std::env::remove_var(lookup.dns_variable);
+        crate::settings::remove(lookup.dns_variable);
         hello.await.expect("the ClientHello")
     }
 
@@ -1078,12 +1232,12 @@ mod tests {
         const KEY: &[u8] = b"\x00\x05a key";
         for alpn in [&b"\x02h2"[..], &b"\x08http/1.1"[..]] {
             let (server, served) = doh_server(alpn, KEY).await;
-            std::env::set_var(
+            crate::settings::set(
                 LOOKUP.dns_variable,
                 format!("https://{server}/dns-query?ct"),
             );
             let key = fetch_ech_config_with(&LOOKUP, &crate::tls::Fingerprint::default()).await;
-            std::env::remove_var(LOOKUP.dns_variable);
+            crate::settings::remove(LOOKUP.dns_variable);
             assert_eq!(key.expect("the key").as_slice(), KEY, "{alpn:?}");
             let asked = served.await.expect("the server");
             assert_eq!(asked.method, "POST");
@@ -1108,7 +1262,7 @@ mod tests {
         for alpn in [&b"\x02h2"[..], &b"\x08http/1.1"[..]] {
             let (server, served) = doh_server(alpn, KEY).await;
             // doh.example.test is never looked up: the connection goes to the address.
-            std::env::set_var(
+            crate::settings::set(
                 LOOKUP.dns_variable,
                 format!(
                     "https://doh.example.test:{}/dns-query@address=127.0.0.1@sni=front.example.test",
@@ -1116,7 +1270,7 @@ mod tests {
                 ),
             );
             let key = fetch_ech_config_with(&LOOKUP, &crate::tls::Fingerprint::default()).await;
-            std::env::remove_var(LOOKUP.dns_variable);
+            crate::settings::remove(LOOKUP.dns_variable);
             assert_eq!(key.expect("the key").as_slice(), KEY, "{alpn:?}");
             let asked = served.await.expect("the server");
             assert_eq!(asked.server_name.as_deref(), Some("front.example.test"));

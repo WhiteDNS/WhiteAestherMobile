@@ -32,7 +32,9 @@ class PsiphonClient(
     private val egressRegion: String,
     /** A loopback SOCKS5 port to dial out through, or 0 to dial the network. */
     private val upstreamPort: Int = 0,
+    private val rawSocks: Boolean = false,
 ) : CarrierClient {
+    private var request: String? = null
     private val mutableState = MutableStateFlow(CarrierSnapshot())
     override val state = mutableState
 
@@ -47,7 +49,11 @@ class PsiphonClient(
                     // The service's own EngineLog is a separate copy nobody sees.
                     message.peekData()?.getString(PsiphonService.EXTRA_NOTICE)?.let { text ->
                         EngineLog.record(
-                            if (message.arg1 == 1) LogLevel.WARN else LogLevel.INFO,
+                            when (message.arg1) {
+                                1 -> LogLevel.WARN
+                                2 -> LogLevel.DEBUG
+                                else -> LogLevel.INFO
+                            },
                             "psiphon",
                             text,
                         )
@@ -58,6 +64,7 @@ class PsiphonClient(
                     super.handleMessage(message)
                     return
                 }
+                if (request == null || message.peekData()?.getString(PsiphonService.EXTRA_REQUEST) != request) return
                 val reported = PsiphonService.State.entries
                     .getOrElse(message.arg1) { PsiphonService.State.STOPPED }
                 mutableState.value = CarrierSnapshot(
@@ -85,9 +92,14 @@ class PsiphonClient(
      */
     override suspend fun start(timeoutMs: Long): Result<Int> {
         bind()
-        context.startService(
+        val previousRequest = request
+        request = java.util.UUID.randomUUID().toString()
+        mutableState.value = CarrierSnapshot(stage = CarrierStage.CONNECTING)
+        val intent =
             Intent(context, PsiphonService::class.java)
                 .setAction(PsiphonService.ACTION_START)
+                .putExtra(PsiphonService.EXTRA_REQUEST, request)
+                .putExtra(PsiphonService.EXTRA_RAW_SOCKS, rawSocks)
                 // Empty means whichever exit Psiphon considers best, which
                 // is the default. A named one is a preference and not a
                 // guarantee: tunnel-core keeps trying rather than substituting,
@@ -100,8 +112,13 @@ class PsiphonClient(
                 .putExtra(
                     PsiphonService.EXTRA_ESTABLISH_SECONDS,
                     PsiphonConfig.establishTimeoutSeconds(timeoutMs),
-                ),
-        )
+                )
+        try {
+            context.startService(intent)
+        } catch (error: Exception) {
+            request = previousRequest
+            return Result.failure(error)
+        }
 
         val settled = withTimeoutOrNull(timeoutMs) {
             mutableState.first { snapshot ->
@@ -128,12 +145,16 @@ class PsiphonClient(
     }
 
     override fun stop() {
-        runCatching {
-            context.startService(
-                Intent(context, PsiphonService::class.java).setAction(PsiphonService.ACTION_STOP),
-            )
+        request?.let { active ->
+            runCatching {
+                context.startService(
+                    Intent(context, PsiphonService::class.java).setAction(PsiphonService.ACTION_STOP)
+                        .putExtra(PsiphonService.EXTRA_REQUEST, active),
+                )
+            }
         }
         unbind()
+        request = null
         mutableState.value = CarrierSnapshot()
     }
 
